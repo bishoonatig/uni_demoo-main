@@ -661,3 +661,87 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             "Some cause descriptions are likely explanations based on the observed schedule, not proof that a single restriction is the only cause.",
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# Quality Assessment v2 integration
+# ---------------------------------------------------------------------------
+
+LOW_SCORE_THRESHOLD = 70.0
+CRITICAL_SCORE_THRESHOLD = 50.0
+
+
+def build_quality_diagnostics(components: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build concise findings for weak Quality Assessment v2 components.
+
+    This complements (and does not replace) analyze_timetable_bottlenecks().
+    The existing detailed bottleneck analysis remains available unchanged.
+    """
+    recommendations = {
+        "student_daily_workload_balance": (
+            "Student workload is concentrated on a small number of days.",
+            "Redistribute teaching minutes more evenly across the cohort's active days.",
+        ),
+        "attendance_efficiency": (
+            "Students are required to attend on too many distinct days.",
+            "Where hard constraints permit, consolidate each cohort's sessions into fewer days.",
+        ),
+        "course_distribution": (
+            "Repeated meetings of some courses are too close together.",
+            "Increase the spacing between repeated sessions of the same course and activity.",
+        ),
+        "instructor_daily_workload_balance": (
+            "Teaching workload is uneven across instructors' active days.",
+            "Redistribute each instructor's teaching minutes across their active days.",
+        ),
+        "instructor_schedule_compactness": (
+            "Some instructor schedules contain substantial idle gaps.",
+            "Place each instructor's sessions closer together within the same day.",
+        ),
+        "room_capacity_efficiency": (
+            "Assigned rooms have substantial unused seating capacity.",
+            "Prefer smaller compatible rooms while preserving the room-capacity hard constraint.",
+        ),
+        "room_time_utilization": (
+            "The overall room inventory is lightly used during defined timetable periods.",
+            "Review whether the available room inventory or timetable operating window is larger than needed.",
+        ),
+    }
+
+    findings: list[dict[str, str]] = []
+    for component in components:
+        score = component.get("score")
+        if component.get("status") != "complete" or score is None:
+            continue
+
+        score = float(score)
+        if score >= LOW_SCORE_THRESHOLD:
+            continue
+
+        key = str(component.get("key", "unknown"))
+        title, recommendation = recommendations.get(
+            key,
+            ("A quality metric is below the target range.", "Review this metric."),
+        )
+        findings.append(
+            {
+                "key": key,
+                "severity": (
+                    "critical" if score < CRITICAL_SCORE_THRESHOLD else "warning"
+                ),
+                "title": title,
+                "recommendation": recommendation,
+                "score": f"{score:.1f}",
+            }
+        )
+
+    return {
+        "available": True,
+        "finding_count": len(findings),
+        "findings": findings,
+        "limitations": [
+            "Findings are based on quality scores and are not proof that a suggested change is feasible.",
+            "Hard-constraint validation is separate from quality scoring.",
+            "Low global room-time utilization does not identify which room or period is underused.",
+        ],
+    }

@@ -10,8 +10,8 @@ from core.database import connect
 from services.group_service import build_schedule_group_ids, resync_all_term_groups
 from services.offering_service import build_offering_activity_sessions
 from services.session_service import load_saved_schedule_sessions
-from services.slot_service import ensure_schedule_load_fits_slots
 from services.quality_score import calculate_timetable_quality
+from services.slot_service import ensure_schedule_load_fits_slots
 
 if TYPE_CHECKING:
     import psycopg
@@ -86,6 +86,12 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
                     in group_rows
                 ]
             )
+            shared_group_sizes: dict[int, int] = {}
+            for _, _, group_id, student_count, _ in group_rows:
+                shared_id = shared_group_ids_by_group_id[group_id]
+                shared_group_sizes[shared_id] = max(
+                    shared_group_sizes.get(shared_id, 0), int(student_count)
+                )
             for course_id, academic_term_id, group_id, student_count, _ in group_rows:
                 groups_by_course_term.setdefault(
                     (course_id, academic_term_id), []
@@ -143,19 +149,22 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
                 session_numbers[session_key] = (
                     session_numbers.get(session_key, 0) + 1
                 )
+                logical_group_ids = tuple(
+                    shared_group_ids_by_group_id[group_id] for group_id in group_ids
+                )
                 sessions.append(
                     Session(
                         next_session_id,
                         instructor_id,
-                        tuple(
-                            shared_group_ids_by_group_id[group_id]
-                            for group_id in group_ids
-                        ),
+                        logical_group_ids,
                         student_count,
                         activity_type,
                         friday_available,
                         online=lecture_online,
                         course_id=course_id,
+                        group_sizes=tuple(
+                            shared_group_sizes[group_id] for group_id in logical_group_ids
+                        ),
                     )
                 )
                 metadata[next_session_id] = (
@@ -269,7 +278,7 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
                         ),
                     )
             schedule_sessions = load_saved_schedule_sessions(connection)
-            quality_score = calculate_timetable_quality(connection, schedule_sessions)
+            quality = calculate_timetable_quality(connection, schedule_sessions)
     except ScheduleTimeoutError as error:
         raise HTTPException(status_code=504, detail=str(error)) from error
     except ScheduleInfeasibleError as error:
@@ -294,8 +303,8 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
     return {
         "scheduled_sessions": len(schedule_sessions),
         "sessions": schedule_sessions,
+        "quality": quality,
         "is_current": True,
         "optimizer": optimizer.id,
         "optimizer_name": optimizer.name,
-        "quality_score": quality_score,
     }

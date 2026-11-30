@@ -15,7 +15,7 @@ FRIDAY = 5
 SATURDAY = 6
 TEACHING_DAYS = (1, 2, 3, 4, 5, 6, 7)
 COURSE_ACTIVITY_TYPES = frozenset({"lecture", "section", "lab"})
-TIMETABLE_RULES_VERSION = 4
+TIMETABLE_RULES_VERSION = 5
 
 ENTITIES: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "departments": ("departments", "id", ("name",)),

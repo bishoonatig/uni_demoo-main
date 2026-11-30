@@ -16,8 +16,8 @@ class CPSATOptimizer(BaseTimetableOptimizer):
     id = "cp_sat"
     name = "Google OR-Tools CP-SAT"
     description = (
-        "Exact constraint satisfaction solver. Guarantees global optimality, "
-        "strict constraint satisfaction, and optimal room capacities."
+        "Google OR-Tools CP-SAT solver. Preserves all hard timetable constraints "
+        "and optimizes a weighted quality objective within the configured time limit."
     )
 
     def generate_schedule(

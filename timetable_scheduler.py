@@ -5,6 +5,7 @@ import os
 import time as _time
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Any
 
 try:
     from ortools.sat.python import cp_model
@@ -39,6 +40,7 @@ class Session:
     friday_available: bool = False
     online: bool = False
     course_id: int | None = None
+    group_sizes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -280,7 +282,12 @@ def generate_schedule(
     group_day_variables: dict[tuple[int, int], list[cp_model.IntVar]] = defaultdict(list)
     group_course_day_variables: dict[tuple[int, int, int], list[cp_model.IntVar]] = defaultdict(list)
     instructor_day_variables: dict[tuple[int, int], list[cp_model.IntVar]] = defaultdict(list)
+    group_daily_duration_terms: dict[tuple[int, int], list[Any]] = defaultdict(list)
+    instructor_daily_duration_terms: dict[tuple[int, int], list[Any]] = defaultdict(list)
+    instructor_day_candidates: dict[tuple[int, int], list[tuple[Any, int, int, int]]] = defaultdict(list)
+    capacity_waste_terms: list[Any] = []
 
+    slot_by_id = {item.time_slot_id: item for item in time_slots}
     for session in sessions:
         session_id = session.session_id
         course_id = course_of(session)
@@ -292,13 +299,27 @@ def generate_schedule(
             choices.append(selected)
             covered = occupied_ids(session, slot)
             day = slot.day_of_week
+            teaching_duration = sum(
+                slot_by_id[slot_id].end_minute - slot_by_id[slot_id].start_minute
+                for slot_id in covered
+            )
+            occupied_end = slot_by_id[covered[-1]].end_minute
 
             if session.instructor_id is not None:
-                instructor_day_variables[(session.instructor_id, day)].append(selected)
+                instructor_day_key = (session.instructor_id, day)
+                instructor_day_variables[instructor_day_key].append(selected)
+                instructor_daily_duration_terms[instructor_day_key].append(
+                    selected * teaching_duration
+                )
+                instructor_day_candidates[instructor_day_key].append(
+                    (selected, slot.start_minute, occupied_end, teaching_duration)
+                )
                 for slot_id in covered:
                     instructor_slot_variables[(session.instructor_id, slot_id)].append(selected)
             for group_id in set(session.group_ids):
-                group_day_variables[(group_id, day)].append(selected)
+                group_day_key = (group_id, day)
+                group_day_variables[group_day_key].append(selected)
+                group_daily_duration_terms[group_day_key].append(selected * teaching_duration)
                 group_course_day_variables[(group_id, course_id, day)].append(selected)
                 for slot_id in covered:
                     group_slot_variables[(group_id, slot_id)].append(selected)
@@ -313,6 +334,11 @@ def generate_schedule(
                     )
                     for slot_id in covered:
                         class_slot_variables[(class_key, slot_id)].append(room_var)
+                    capacity_waste_terms.append(
+                        room_var
+                        * max(0, class_key[0] - session.student_count)
+                        * teaching_duration
+                    )
                 # Picking this period means picking exactly one room class.
                 model.Add(sum(options) == selected)
         model.AddExactlyOne(choices)
@@ -340,6 +366,7 @@ def generate_schedule(
     # ------------------------------------------------------------------
     # Student-group daily rules
     # ------------------------------------------------------------------
+    group_presence_variables: dict[tuple[int, int], cp_model.IntVar] = {}
     for group_id in sessions_by_group:
         group_attendance_days = []
         group_courses = weekly_group_courses[group_id]
@@ -350,6 +377,7 @@ def generate_schedule(
 
             # present <=> at least one session on this day (as clauses)
             present = model.NewBoolVar("")
+            group_presence_variables[(group_id, day)] = present
             for variable in daily_session_variables:
                 model.AddImplication(variable, present)
             model.AddBoolOr([present.Not(), *daily_session_variables])
@@ -402,6 +430,222 @@ def generate_schedule(
 
         if group_attendance_days:
             model.Add(sum(group_attendance_days) <= MAX_ATTENDANCE_DAYS)
+
+    # ------------------------------------------------------------------
+    # Soft quality objective (hard constraints above remain unchanged)
+    # ------------------------------------------------------------------
+    objective_terms: list[Any] = []
+    objective_scale = 1_000_000
+
+    # Student daily workload balance: minimize pairwise differences in total
+    # teaching minutes, comparing only days on which the cohort is present.
+    group_day_keys: dict[int, list[int]] = defaultdict(list)
+    for group_id, day in group_day_variables:
+        group_day_keys[group_id].append(day)
+    group_size_by_id: dict[int, int] = defaultdict(lambda: 1)
+    for session in sessions:
+        for index, group_id in enumerate(session.group_ids):
+            size = session.group_sizes[index] if index < len(session.group_sizes) else 1
+            group_size_by_id[group_id] = max(group_size_by_id[group_id], int(size))
+    total_student_cohort_weight = sum(
+        group_size_by_id[group_id] for group_id in group_day_keys
+    ) or 1
+    for group_id, days in group_day_keys.items():
+        pair_count = len(days) * (len(days) - 1) // 2
+        student_balance_coefficient = max(
+            1,
+            int(
+                12 * objective_scale * group_size_by_id[group_id]
+                / (1440 * total_student_cohort_weight * max(1, pair_count))
+            ),
+        )
+        for index, first_day in enumerate(days):
+            for second_day in days[index + 1 :]:
+                difference = model.NewIntVar(0, 1440, "student_daily_workload_diff")
+                both_days_active = [
+                    group_presence_variables[(group_id, first_day)],
+                    group_presence_variables[(group_id, second_day)],
+                ]
+                first_minutes = sum(group_daily_duration_terms[(group_id, first_day)])
+                second_minutes = sum(group_daily_duration_terms[(group_id, second_day)])
+                model.Add(difference >= first_minutes - second_minutes).OnlyEnforceIf(
+                    both_days_active
+                )
+                model.Add(difference >= second_minutes - first_minutes).OnlyEnforceIf(
+                    both_days_active
+                )
+                objective_terms.append(difference * student_balance_coefficient)
+
+    # Attendance efficiency: fewer distinct attendance days per logical group.
+    attendance_coefficients = {
+        group_id: max(
+            1,
+            int(
+                11 * objective_scale * group_size_by_id[group_id]
+                / ((MAX_ATTENDANCE_DAYS - 1) * total_student_cohort_weight)
+            ),
+        )
+        for group_id in group_day_keys
+    }
+    objective_terms.extend(
+        presence * attendance_coefficients[group_id]
+        for (group_id, _), presence in group_presence_variables.items()
+    )
+
+    # Course distribution: penalize selected pairs of repeated sessions whose
+    # cyclic weekly gap in either direction is shorter than 24 hours.
+    course_streams: dict[tuple[int, int, str, bool], list[Session]] = defaultdict(list)
+    for group_id, group_sessions in sessions_by_group.items():
+        for session in group_sessions:
+            course_streams[(
+                group_id,
+                course_of(session),
+                (session.activity_type or "").casefold(),
+                bool(is_seconded_lecture(session) and not session.online),
+            )].append(session)
+    course_pair_weight = sum(
+        (len(stream) * (len(stream) - 1) // 2) * group_size_by_id[group_id]
+        for (group_id, _, _, _), stream in course_streams.items()
+    ) or 1
+    week_minutes = 7 * 1440
+    for (group_id, _, _, _), stream in course_streams.items():
+        course_gap_coefficient = max(
+            1,
+            int(
+                10 * objective_scale * group_size_by_id[group_id]
+                / (1440 * course_pair_weight)
+            ),
+        )
+        for first_index, first_session in enumerate(stream):
+            for second_session in stream[first_index + 1 :]:
+                for first_slot in slots_by_session[first_session.session_id]:
+                    first_var = slot_variables[first_session.session_id][first_slot.time_slot_id]
+                    first_covered = occupied_ids(first_session, first_slot)
+                    first_start = first_slot.day_of_week * 1440 + first_slot.start_minute
+                    first_end = (
+                        first_slot.day_of_week * 1440
+                        + slot_by_id[first_covered[-1]].end_minute
+                    )
+                    for second_slot in slots_by_session[second_session.session_id]:
+                        second_var = slot_variables[second_session.session_id][second_slot.time_slot_id]
+                        second_covered = occupied_ids(second_session, second_slot)
+                        second_start = second_slot.day_of_week * 1440 + second_slot.start_minute
+                        second_end = (
+                            second_slot.day_of_week * 1440
+                            + slot_by_id[second_covered[-1]].end_minute
+                        )
+                        first_to_second = (second_start - first_end) % week_minutes
+                        second_to_first = (first_start - second_end) % week_minutes
+                        spacing_deficit = max(0, 1440 - first_to_second) + max(
+                            0, 1440 - second_to_first
+                        )
+                        if spacing_deficit <= 0:
+                            continue
+                        both_selected = model.NewBoolVar("course_sessions_too_close")
+                        model.AddBoolAnd([first_var, second_var]).OnlyEnforceIf(
+                            both_selected
+                        )
+                        model.AddBoolOr(
+                            [first_var.Not(), second_var.Not(), both_selected]
+                        )
+                        objective_terms.append(
+                            both_selected * spacing_deficit * course_gap_coefficient
+                        )
+
+    # Instructor daily workload balance and compactness.
+    instructor_day_presence: dict[tuple[int, int], cp_model.IntVar] = {}
+    instructor_day_keys: dict[int, list[int]] = defaultdict(list)
+    for instructor_id, day in instructor_day_variables:
+        instructor_day_keys[instructor_id].append(day)
+        variables = instructor_day_variables[(instructor_id, day)]
+        present = model.NewBoolVar("instructor_present_day")
+        instructor_day_presence[(instructor_id, day)] = present
+        for variable in variables:
+            model.AddImplication(variable, present)
+        model.AddBoolOr([present.Not(), *variables])
+
+    instructor_count = max(1, len(instructor_day_keys))
+    for instructor_id, days in instructor_day_keys.items():
+        pair_count = len(days) * (len(days) - 1) // 2
+        instructor_balance_coefficient = max(
+            1, int(18 * objective_scale / (1440 * instructor_count * max(1, pair_count)))
+        )
+        for index, first_day in enumerate(days):
+            for second_day in days[index + 1 :]:
+                difference = model.NewIntVar(0, 1440, "instructor_daily_workload_diff")
+                both_days_active = [
+                    instructor_day_presence[(instructor_id, first_day)],
+                    instructor_day_presence[(instructor_id, second_day)],
+                ]
+                first_minutes = sum(
+                    instructor_daily_duration_terms[(instructor_id, first_day)]
+                )
+                second_minutes = sum(
+                    instructor_daily_duration_terms[(instructor_id, second_day)]
+                )
+                model.Add(difference >= first_minutes - second_minutes).OnlyEnforceIf(
+                    both_days_active
+                )
+                model.Add(difference >= second_minutes - first_minutes).OnlyEnforceIf(
+                    both_days_active
+                )
+                objective_terms.append(difference * instructor_balance_coefficient)
+
+    instructor_days_per_person: dict[int, int] = defaultdict(int)
+    for instructor_id, _ in instructor_day_candidates:
+        instructor_days_per_person[instructor_id] += 1
+    for (instructor_id, day), candidates in instructor_day_candidates.items():
+        compactness_coefficient = max(
+            1,
+            int(
+                15 * objective_scale
+                / (720 * instructor_count * max(1, instructor_days_per_person[instructor_id]))
+            ),
+        )
+        first_start = model.NewIntVar(0, 1440, "instructor_first_start")
+        last_end = model.NewIntVar(0, 1440, "instructor_last_end")
+        model.Add(last_end >= first_start)
+        for selected, start_minute, end_minute, _ in candidates:
+            model.Add(first_start <= start_minute + 1440 * (1 - selected))
+            model.Add(last_end >= end_minute - 1440 * (1 - selected))
+        teaching_minutes = sum(
+            selected * duration for selected, _, _, duration in candidates
+        )
+        idle_minutes = model.NewIntVar(0, 1440, "instructor_idle_minutes")
+        model.Add(idle_minutes == last_end - first_start - teaching_minutes)
+        objective_terms.append(idle_minutes * compactness_coefficient)
+
+    # Room capacity efficiency: prefer the smallest compatible room class.
+    # The denominator (scheduled seat-hours) varies with the chosen room, so
+    # this is an integer-scaled wasted-seat-minute surrogate.
+    max_room_capacity = max((room.capacity for room in rooms), default=1)
+    total_physical_minutes = sum(
+        max(
+            sum(
+                slot_by_id[slot_id].end_minute - slot_by_id[slot_id].start_minute
+                for slot_id in occupied_ids(session, slot)
+            )
+            for slot in slots_by_session[session.session_id]
+        )
+        for session in sessions
+        if not session.online
+    )
+    room_capacity_coefficient = max(
+        1,
+        int(
+            17 * objective_scale
+            / max(1, max_room_capacity * max(1, total_physical_minutes))
+        ),
+    )
+    objective_terms.extend(
+        term * room_capacity_coefficient for term in capacity_waste_terms
+    )
+
+    # Room time utilization is intentionally not an objective: with all rooms
+    # assumed available in every slot and a fixed set of sessions, occupied
+    # room-minutes are constant regardless of the selected placements.
+    if objective_terms:
+        model.Minimize(sum(objective_terms))
 
     built = _time.monotonic()
     logger.info(

@@ -139,6 +139,55 @@
     .diagnostic-affected { margin: 8px 0 0; padding-left: 16px; color: #596760; font-size: 10px; line-height: 1.55; }
     .diagnostic-empty { padding: 12px; border: 1px dashed #cbd8d1; border-radius: 5px; color: var(--muted); font-size: 11px; }
     .diagnostic-limitations { margin: 11px 0 0; color: var(--muted); font-size: 9px; line-height: 1.5; }
+
+    .generator-tabs { display: flex; gap: 8px; margin: 22px 0 0; border-bottom: 1px solid var(--line); }
+    .generator-tab { position: relative; display: inline-flex; align-items: center; gap: 9px; min-height: 48px; padding: 0 18px; border: 0; border-bottom: 3px solid transparent; border-radius: 7px 7px 0 0; background: transparent; color: var(--muted); font-size: 13px; font-weight: 700; cursor: pointer; }
+    .generator-tab:hover:not(:disabled) { background: var(--soft); color: var(--green-dark); }
+    .generator-tab.active { border-bottom-color: var(--green); background: #f4f8f5; color: var(--green-dark); }
+    .generator-tab:disabled { cursor: not-allowed; opacity: .48; }
+    .tab-icon { font-size: 18px; line-height: 1; }
+    .tab-hint { margin-left: 3px; color: var(--muted); font-size: 10px; font-weight: 500; }
+    .workspace-tab-panel { padding-top: 18px; }
+    .workspace-tab-panel[hidden] { display: none !important; }
+    .assessment-tab-panel { min-height: 440px; }
+    .quality-panel { margin-top: 0; padding: 28px; border: 1px solid #d7e0dc; border-radius: 9px; background: #f8fbf9; }
+    .assessment-page-heading { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding-bottom: 22px; border-bottom: 1px solid #d7e0dc; }
+    .assessment-page-heading h3 { margin: 7px 0 5px; color: var(--ink); font: 500 27px Georgia, serif; }
+    .assessment-page-heading p { margin: 0; max-width: 680px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+    .assessment-page-heading .quality-score { padding: 13px 18px; border: 1px solid #cbded2; border-radius: 9px; background: white; }
+    .assessment-page-heading .quality-score strong { font-size: 42px; }
+    .assessment-section-heading { margin: 23px 0 14px; }
+    .assessment-section-heading h4 { margin: 0; color: var(--ink); font-size: 17px; }
+    .assessment-section-heading p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+    .quality-breakdown { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 28px; margin-top: 0; }
+    .quality-item-head { margin-bottom: 8px; font-size: 13px; }
+    .quality-track { height: 10px; }
+    .quality-note { margin-top: 17px; font-size: 11px; }
+    .diagnostic-section { margin-top: 28px; padding-top: 8px; }
+    .diagnostic-section .assessment-section-heading { margin-top: 12px; }
+    .diagnostic-section h4 { font-size: 17px; }
+    .diagnostic-intro { font-size: 12px; }
+    .diagnostic-flexibility { margin: 0 0 18px; padding: 14px 16px; font-size: 12px; line-height: 1.6; }
+    .diagnostic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .diagnostic-card { padding: 18px; border-radius: 8px; }
+    .diagnostic-category { font-size: 10px; }
+    .diagnostic-card h5 { margin: 6px 0 10px; font-size: 15px; }
+    .diagnostic-severity { padding: 4px 8px; font-size: 10px; }
+    .diagnostic-card p { margin-top: 9px; font-size: 12px; line-height: 1.65; }
+    .diagnostic-affected { margin-top: 12px; font-size: 12px; line-height: 1.7; }
+    .diagnostic-empty { padding: 18px; font-size: 13px; }
+    .diagnostic-limitations { margin-top: 16px; font-size: 11px; line-height: 1.6; }
+    .assessment-empty { display: grid; justify-items: center; align-content: center; min-height: 360px; padding: 40px 24px; text-align: center; border: 1px dashed #cbd8d1; border-radius: 9px; background: #f8fbf9; }
+    .assessment-empty[hidden] { display: none; }
+    .assessment-empty-icon { display: grid; place-items: center; width: 54px; height: 54px; margin-bottom: 13px; border-radius: 16px; background: #e7f0ea; color: var(--green-dark); font-size: 27px; }
+    .assessment-empty h3 { margin: 0; color: var(--ink); font: 500 22px Georgia, serif; }
+    .assessment-empty p { max-width: 490px; margin: 9px 0 18px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+    .quality-stakeholder-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .quality-stakeholder-card { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 7px; background: #fff; }
+    .quality-stakeholder-card span { display: block; color: var(--muted); font-size: 11px; line-height: 1.45; }
+    .quality-stakeholder-card strong { display: block; margin: 5px 0; color: var(--green-dark); font: 600 23px Georgia, serif; }
+    .quality-item-explanation { margin-top: 5px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+    @media (max-width: 560px) { .quality-stakeholder-summary { grid-template-columns: 1fr; } }
     .schedule-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 18px; }
     .schedule-toolbar .field { min-width: 190px; flex: 1; }
     .schedule-table { min-width: 820px; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
@@ -185,7 +234,19 @@
       .quality-breakdown { grid-template-columns: minmax(0, 1fr); }
       .diagnostic-grid { grid-template-columns: minmax(0, 1fr); }
     }
-  </style>
+  
+    @media (max-width: 760px) {
+      .generator-tab { flex: 1; justify-content: center; padding: 0 10px; font-size: 12px; }
+      .tab-hint { display: none; }
+      .quality-panel { padding: 18px; }
+      .assessment-page-heading { align-items: flex-start; flex-direction: column-reverse; gap: 14px; }
+      .assessment-page-heading h3 { font-size: 23px; }
+      .assessment-page-heading .quality-score { padding: 8px 12px; }
+      .assessment-page-heading .quality-score strong { font-size: 32px; }
+      .quality-breakdown, .diagnostic-grid { grid-template-columns: 1fr; }
+      .assessment-empty { min-height: 300px; }
+    }
+</style>
 </head>
 <body>
   <header class="topbar">
@@ -232,21 +293,16 @@
           <button class="primary" id="generateButton" type="button" disabled>Generate all terms</button>
         </div>
         <div class="status" id="generateStatus" role="status">Generate once to schedule all terms together and avoid instructor or room conflicts.</div>
-        <section class="quality-panel" id="qualityPanel" hidden aria-live="polite" aria-labelledby="qualityHeading">
-          <div class="quality-summary">
-            <div><div class="eyebrow">Schedule assessment</div><h3 id="qualityHeading">Timetable quality</h3></div>
-            <div class="quality-score"><strong id="qualityScoreValue">—</strong><span>/ 100</span></div>
-          </div>
-          <div class="quality-breakdown" id="qualityBreakdown"></div>
-          <p class="quality-note">A descriptive assessment of the saved timetable, not a measure of optimizer accuracy or global optimality.</p>
-          <div class="diagnostic-section">
-            <h4>What is holding this timetable back?</h4>
-            <p class="diagnostic-intro">Observed weaknesses and resource bottlenecks that may limit further improvement.</p>
-            <div class="diagnostic-flexibility" id="diagnosticFlexibility" hidden></div>
-            <div class="diagnostic-grid" id="diagnosticFindings"></div>
-            <p class="diagnostic-limitations" id="diagnosticLimitations"></p>
-          </div>
-        </section>
+        <nav class="generator-tabs" id="generatorTabs" aria-label="Timetable workspace">
+          <button class="generator-tab active" id="scheduleTabButton" type="button" role="tab" aria-selected="true" aria-controls="scheduleTabPanel">
+            <span class="tab-icon" aria-hidden="true">▦</span> Schedule
+          </button>
+          <button class="generator-tab" id="assessmentTabButton" type="button" role="tab" aria-selected="false" aria-controls="assessmentTabPanel" disabled>
+            <span class="tab-icon" aria-hidden="true">◈</span> Quality assessment
+            <span class="tab-hint" id="assessmentTabHint">Generate a timetable first</span>
+          </button>
+        </nav>
+        <section class="workspace-tab-panel active" id="scheduleTabPanel" role="tabpanel" aria-labelledby="scheduleTabButton">
         <div class="schedule-toolbar" id="scheduleToolbar" hidden>
           <div class="field"><label for="scheduleMode">Schedule view</label><select id="scheduleMode"><option value="all_groups">All student groups</option><option value="group">Student group</option><option value="instructor">Instructor</option><option value="room">Room</option></select></div>
           <div class="field"><label for="scheduleTarget">Choose</label><select id="scheduleTarget"></select></div>
@@ -264,6 +320,40 @@
         <h3 class="schedule-title" id="scheduleTitle" hidden></h3>
         <div id="scheduleResults" class="empty"><strong>No timetable yet</strong>Generated sessions will appear here.</div>
         <p class="footnote">You can edit or remove individual sessions from the timetable. Changes are saved automatically; generating again replaces all manual timetable changes.</p>
+        </section>
+        <section class="workspace-tab-panel assessment-tab-panel" id="assessmentTabPanel" role="tabpanel" aria-labelledby="assessmentTabButton" hidden>
+          <section class="quality-panel" id="qualityPanel" hidden aria-live="polite" aria-labelledby="qualityHeading">
+            <div class="assessment-page-heading">
+              <div>
+                <div class="eyebrow">Timetable intelligence</div>
+                <h3 id="qualityHeading">Quality assessment &amp; bottleneck analysis</h3>
+                <p>Understand how well the timetable performs and what is limiting further improvement.</p>
+              </div>
+              <div class="quality-score"><strong id="qualityScoreValue">—</strong><span>/ 100</span></div>
+            </div>
+            <div class="assessment-section-heading">
+              <h4>Quality breakdown</h4>
+              <p>How the generated timetable performs against the selected quality criteria.</p>
+            </div>
+            <div class="quality-breakdown" id="qualityBreakdown"></div>
+            <p class="quality-note">This is a descriptive assessment of the saved timetable, not a measure of optimizer accuracy or proof of global optimality.</p>
+            <div class="diagnostic-section">
+              <div class="assessment-section-heading">
+                <h4>What is holding this timetable back?</h4>
+                <p>Detected weaknesses, constrained sessions, and resource bottlenecks that may prevent a better arrangement.</p>
+              </div>
+              <div class="diagnostic-flexibility" id="diagnosticFlexibility" hidden></div>
+              <div class="diagnostic-grid" id="diagnosticFindings"></div>
+              <p class="diagnostic-limitations" id="diagnosticLimitations"></p>
+            </div>
+          </section>
+          <div class="assessment-empty" id="assessmentEmpty">
+            <div class="assessment-empty-icon" aria-hidden="true">◈</div>
+            <h3>No assessment yet</h3>
+            <p>Generate a timetable to see its quality score, detailed breakdown, and the factors that may be preventing further improvement.</p>
+            <button class="secondary" id="assessmentGoSchedule" type="button">Go to schedule</button>
+          </div>
+        </section>
       </section>
     </div>
   </main>
@@ -701,34 +791,93 @@
       const panel = document.getElementById("qualityPanel");
       const value = document.getElementById("qualityScoreValue");
       const breakdown = document.getElementById("qualityBreakdown");
-      if (!quality || typeof quality.score_percent !== "number") {
+      const assessmentTabButton = document.getElementById("assessmentTabButton");
+      const assessmentEmpty = document.getElementById("assessmentEmpty");
+      const assessmentTabHint = document.getElementById("assessmentTabHint");
+
+      if (!quality) {
         panel.hidden = true;
         breakdown.replaceChildren();
+        assessmentTabButton.disabled = true;
+        assessmentTabHint.textContent = "Generate a timetable first";
+        assessmentEmpty.hidden = false;
         return;
       }
+
       panel.hidden = false;
-      value.textContent = quality.score_percent.toFixed(1) + "%";
+      assessmentTabButton.disabled = false;
+      assessmentTabHint.textContent = "";
+      assessmentEmpty.hidden = true;
+      const overall = quality.score_percent;
+      value.textContent = typeof overall === "number" ? `${overall.toFixed(1)}%` : "Incomplete";
       breakdown.replaceChildren();
-      renderQualityDiagnostics(quality.diagnostics || null);
+
+      // Stakeholder summaries make the equal student/instructor/university
+      // weighting visible without replacing the detailed metric breakdown.
+      const stakeholderLabels = {
+        students: "Students · 33%",
+        instructors: "Instructors · 33%",
+        university: "University · 34%"
+      };
+      const stakeholderCategories = quality.stakeholder_categories || {};
+      if (Object.keys(stakeholderCategories).length) {
+        const summary = document.createElement("div");
+        summary.className = "quality-stakeholder-summary";
+        Object.entries(stakeholderLabels).forEach(([key, label]) => {
+          const category = stakeholderCategories[key];
+          if (!category) return;
+          const card = document.createElement("div");
+          card.className = "quality-stakeholder-card";
+          const heading = document.createElement("span");
+          heading.textContent = label;
+          const score = document.createElement("strong");
+          score.textContent = category.score == null
+            ? (category.status === "not_applicable" ? "N/A" : "Incomplete")
+            : `${Number(category.score).toFixed(1)}%`;
+          const status = document.createElement("span");
+          status.textContent = category.status === "complete"
+            ? (category.reweighted ? "Complete · N/A metric weight redistributed" : "Complete")
+            : category.status === "not_applicable"
+              ? "Not applicable"
+              : "Assessment incomplete";
+          card.append(heading, score, status);
+          summary.append(card);
+        });
+        breakdown.append(summary);
+      }
+
       (quality.components || []).forEach((component) => {
         const item = document.createElement("div");
         item.className = "quality-item";
         const head = document.createElement("div");
         head.className = "quality-item-head";
         const label = document.createElement("span");
-        label.textContent = `${component.label} (${component.weight}%)`;
+        label.textContent = `${component.label || component.key} (${component.weight ?? "—"}%)`;
         const score = document.createElement("strong");
-        score.textContent = `${Number(component.score).toFixed(1)}%`;
+        score.textContent = component.score == null
+          ? (component.status === "not_applicable" ? "N/A" : "Incomplete")
+          : `${Number(component.score).toFixed(1)}%`;
         head.append(label, score);
-        const track = document.createElement("div");
-        track.className = "quality-track";
-        const fill = document.createElement("div");
-        fill.className = "quality-fill";
-        fill.style.width = `${Math.max(0, Math.min(100, Number(component.score)))}%`;
-        track.append(fill);
-        item.append(head, track);
+        item.append(head);
+
+        if (component.score != null) {
+          const track = document.createElement("div");
+          track.className = "quality-track";
+          const fill = document.createElement("div");
+          fill.className = "quality-fill";
+          fill.style.width = `${Math.max(0, Math.min(100, Number(component.score)))}%`;
+          track.append(fill);
+          item.append(track);
+        }
+
+        const explanation = document.createElement("div");
+        explanation.className = "quality-item-explanation";
+        explanation.textContent = `${String(component.status || "unknown").replaceAll("_", " ")} · ${component.explanation || ""}`;
+        item.append(explanation);
         breakdown.append(item);
       });
+
+      renderQualityDiagnostics(quality.diagnostics || null);
     }
     function renderQualityDiagnostics(diagnostics) {
       const findings = document.getElementById("diagnosticFindings");
@@ -843,7 +992,8 @@
     }
     function renderSchedule(result) {
       latestSchedule = result;
-      renderQualityScore(result.quality_score);
+      latestSchedule.quality_score = result.quality || result.quality_score || null;
+      renderQualityScore(latestSchedule.quality_score);
       scheduleSwapSelection = [];
       const hasSelectedTerm = result.sessions.some(
         (session) => String(session.academic_term_id) === termSelect.value
@@ -1552,6 +1702,26 @@
       } catch (error) { setStatus(status, error.message, "error"); }
       finally { button.disabled = false; button.textContent = "Generate all terms"; }
     });
+    function setGeneratorTab(tab) {
+      const isAssessment = tab === "assessment";
+      const scheduleButton = document.getElementById("scheduleTabButton");
+      const assessmentButton = document.getElementById("assessmentTabButton");
+      const schedulePanel = document.getElementById("scheduleTabPanel");
+      const assessmentPanel = document.getElementById("assessmentTabPanel");
+      if (isAssessment && assessmentButton.disabled) return;
+      scheduleButton.classList.toggle("active", !isAssessment);
+      assessmentButton.classList.toggle("active", isAssessment);
+      scheduleButton.setAttribute("aria-selected", String(!isAssessment));
+      assessmentButton.setAttribute("aria-selected", String(isAssessment));
+      schedulePanel.hidden = isAssessment;
+      assessmentPanel.hidden = !isAssessment;
+      schedulePanel.classList.toggle("active", !isAssessment);
+      assessmentPanel.classList.toggle("active", isAssessment);
+    }
+    document.getElementById("scheduleTabButton").addEventListener("click", () => setGeneratorTab("schedule"));
+    document.getElementById("assessmentTabButton").addEventListener("click", () => setGeneratorTab("assessment"));
+    document.getElementById("assessmentGoSchedule").addEventListener("click", () => setGeneratorTab("schedule"));
+
     renderFields();
     Promise.all([refreshData(), api("/api/schedule"), loadOptimizers()]).then(([, savedSchedule]) => {
       if (savedSchedule.sessions.length) {
