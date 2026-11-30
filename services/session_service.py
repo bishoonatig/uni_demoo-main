@@ -10,6 +10,7 @@ from core.database import connect
 from schemas.schedule import ScheduleSessionSwap, ScheduleSessionUpdate
 from services.offering_service import is_seconded_lecture
 from services.slot_service import schedule_slot_window
+from services.quality_score import calculate_timetable_quality
 
 if TYPE_CHECKING:
     import psycopg
@@ -67,6 +68,7 @@ def get_saved_schedule() -> dict[str, Any]:
     try:
         with connect() as connection:
             sessions = load_saved_schedule_sessions(connection)
+            quality_score = calculate_timetable_quality(connection, sessions)
     except Exception as error:
         if psycopg and isinstance(error, psycopg.errors.UndefinedColumn):
             raise HTTPException(
@@ -84,6 +86,7 @@ def get_saved_schedule() -> dict[str, Any]:
     return {
         "scheduled_sessions": len(sessions),
         "sessions": sessions,
+        "quality_score": quality_score,
         "is_current": bool(sessions)
         and all(
             session["schedule_version"] == TIMETABLE_RULES_VERSION

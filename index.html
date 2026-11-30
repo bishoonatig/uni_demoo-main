@@ -108,6 +108,37 @@
     .status.error { color: var(--coral); }
     .status.success { color: var(--green-dark); }
     .schedule-wrap { overflow: auto; margin-top: 12px; border: 1px solid #cbd8d1; border-radius: 8px; background: white; box-shadow: 0 8px 22px rgba(23, 37, 34, .06); }
+    .quality-panel { margin-top: 16px; padding: 16px; border: 1px solid #d7e0dc; border-radius: 6px; background: #f8fbf9; }
+    .quality-panel[hidden] { display: none; }
+    .quality-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .quality-summary h3 { margin: 4px 0 0; font: 500 18px Georgia, serif; }
+    .quality-score { display: flex; align-items: baseline; gap: 4px; color: var(--green-dark); white-space: nowrap; }
+    .quality-score strong { font: 600 32px Georgia, serif; }
+    .quality-score span { color: var(--muted); font-size: 12px; }
+    .quality-breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px 18px; margin-top: 15px; }
+    .quality-item { min-width: 0; }
+    .quality-item-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 5px; color: #465650; font-size: 11px; }
+    .quality-item-head strong { color: var(--ink); white-space: nowrap; }
+    .quality-track { height: 6px; overflow: hidden; border-radius: 8px; background: #e2eae5; }
+    .quality-fill { height: 100%; border-radius: inherit; background: var(--green); }
+    .quality-note { margin: 12px 0 0; color: var(--muted); font-size: 10px; line-height: 1.4; }
+    .diagnostic-section { margin-top: 18px; padding-top: 15px; border-top: 1px solid #d7e0dc; }
+    .diagnostic-section h4 { margin: 0; color: var(--ink); font-size: 13px; }
+    .diagnostic-intro { margin: 5px 0 12px; color: var(--muted); font-size: 10px; line-height: 1.5; }
+    .diagnostic-flexibility { margin: 0 0 12px; padding: 9px 11px; border-radius: 5px; background: #edf3ef; color: #465650; font-size: 10px; line-height: 1.5; }
+    .diagnostic-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .diagnostic-card { min-width: 0; padding: 12px; border: 1px solid #dce5df; border-radius: 5px; background: #fff; }
+    .diagnostic-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .diagnostic-category { color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .06em; }
+    .diagnostic-card h5 { margin: 4px 0 8px; color: var(--ink); font-size: 12px; line-height: 1.4; }
+    .diagnostic-severity { flex: 0 0 auto; padding: 3px 6px; border-radius: 10px; background: #f4eee0; color: #805d20; font-size: 9px; text-transform: uppercase; }
+    .diagnostic-severity.high { background: #f9e8e5; color: #a14335; }
+    .diagnostic-severity.low { background: #edf2ee; color: #53685d; }
+    .diagnostic-card p { margin: 6px 0 0; color: #596760; font-size: 10px; line-height: 1.5; }
+    .diagnostic-card p strong { color: #35443d; }
+    .diagnostic-affected { margin: 8px 0 0; padding-left: 16px; color: #596760; font-size: 10px; line-height: 1.55; }
+    .diagnostic-empty { padding: 12px; border: 1px dashed #cbd8d1; border-radius: 5px; color: var(--muted); font-size: 11px; }
+    .diagnostic-limitations { margin: 11px 0 0; color: var(--muted); font-size: 9px; line-height: 1.5; }
     .schedule-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 18px; }
     .schedule-toolbar .field { min-width: 190px; flex: 1; }
     .schedule-table { min-width: 820px; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
@@ -151,6 +182,8 @@
       .generator-bar { align-items: stretch; flex-direction: column; }
       .generator-bar button { width: 100%; }
       .field-grid { gap: 11px 9px; }
+      .quality-breakdown { grid-template-columns: minmax(0, 1fr); }
+      .diagnostic-grid { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
 </head>
@@ -199,6 +232,21 @@
           <button class="primary" id="generateButton" type="button" disabled>Generate all terms</button>
         </div>
         <div class="status" id="generateStatus" role="status">Generate once to schedule all terms together and avoid instructor or room conflicts.</div>
+        <section class="quality-panel" id="qualityPanel" hidden aria-live="polite" aria-labelledby="qualityHeading">
+          <div class="quality-summary">
+            <div><div class="eyebrow">Schedule assessment</div><h3 id="qualityHeading">Timetable quality</h3></div>
+            <div class="quality-score"><strong id="qualityScoreValue">—</strong><span>/ 100</span></div>
+          </div>
+          <div class="quality-breakdown" id="qualityBreakdown"></div>
+          <p class="quality-note">A descriptive assessment of the saved timetable, not a measure of optimizer accuracy or global optimality.</p>
+          <div class="diagnostic-section">
+            <h4>What is holding this timetable back?</h4>
+            <p class="diagnostic-intro">Observed weaknesses and resource bottlenecks that may limit further improvement.</p>
+            <div class="diagnostic-flexibility" id="diagnosticFlexibility" hidden></div>
+            <div class="diagnostic-grid" id="diagnosticFindings"></div>
+            <p class="diagnostic-limitations" id="diagnosticLimitations"></p>
+          </div>
+        </section>
         <div class="schedule-toolbar" id="scheduleToolbar" hidden>
           <div class="field"><label for="scheduleMode">Schedule view</label><select id="scheduleMode"><option value="all_groups">All student groups</option><option value="group">Student group</option><option value="instructor">Instructor</option><option value="room">Room</option></select></div>
           <div class="field"><label for="scheduleTarget">Choose</label><select id="scheduleTarget"></select></div>
@@ -649,8 +697,153 @@
       const hour = Number(hourText);
       return `${hour % 12 || 12}:${minuteText} ${hour >= 12 ? "PM" : "AM"}`;
     }
+    function renderQualityScore(quality) {
+      const panel = document.getElementById("qualityPanel");
+      const value = document.getElementById("qualityScoreValue");
+      const breakdown = document.getElementById("qualityBreakdown");
+      if (!quality || typeof quality.score_percent !== "number") {
+        panel.hidden = true;
+        breakdown.replaceChildren();
+        return;
+      }
+      panel.hidden = false;
+      value.textContent = quality.score_percent.toFixed(1) + "%";
+      breakdown.replaceChildren();
+      renderQualityDiagnostics(quality.diagnostics || null);
+      (quality.components || []).forEach((component) => {
+        const item = document.createElement("div");
+        item.className = "quality-item";
+        const head = document.createElement("div");
+        head.className = "quality-item-head";
+        const label = document.createElement("span");
+        label.textContent = `${component.label} (${component.weight}%)`;
+        const score = document.createElement("strong");
+        score.textContent = `${Number(component.score).toFixed(1)}%`;
+        head.append(label, score);
+        const track = document.createElement("div");
+        track.className = "quality-track";
+        const fill = document.createElement("div");
+        fill.className = "quality-fill";
+        fill.style.width = `${Math.max(0, Math.min(100, Number(component.score)))}%`;
+        track.append(fill);
+        item.append(head, track);
+        breakdown.append(item);
+      });
+    }
+    function renderQualityDiagnostics(diagnostics) {
+      const findings = document.getElementById("diagnosticFindings");
+      const flexibility = document.getElementById("diagnosticFlexibility");
+      const limitations = document.getElementById("diagnosticLimitations");
+      findings.replaceChildren();
+      flexibility.hidden = true;
+      limitations.textContent = "";
+      if (!diagnostics || diagnostics.available === false) {
+        const unavailable = document.createElement("div");
+        unavailable.className = "diagnostic-empty";
+        unavailable.textContent = "Diagnostic analysis is temporarily unavailable. The timetable and its quality score are still available.";
+        findings.append(unavailable);
+        return;
+      }
+
+      const summary = Number(diagnostics.finding_count || 0);
+      if (diagnostics.flexibility) {
+        const data = diagnostics.flexibility;
+        flexibility.hidden = false;
+        flexibility.textContent =
+          `${data.constrained_sessions} of ${data.total_sessions} sessions have at most one alternative period after checking resource conflicts and selected daily scheduling rules. ` +
+          `Average direct alternatives per session: ${data.average_direct_alternatives}.`;
+      }
+
+      if (!summary) {
+        const empty = document.createElement("div");
+        empty.className = "diagnostic-empty";
+        empty.textContent = "No major weaknesses were detected by the current diagnostic checks.";
+        findings.append(empty);
+      }
+
+      (diagnostics.findings || []).forEach((finding) => {
+        const card = document.createElement("article");
+        card.className = "diagnostic-card";
+
+        const head = document.createElement("div");
+        head.className = "diagnostic-card-head";
+        const headingWrap = document.createElement("div");
+        const category = document.createElement("div");
+        category.className = "diagnostic-category";
+        category.textContent = finding.category || "Schedule diagnostic";
+        const title = document.createElement("h5");
+        title.textContent = finding.title || "Potential improvement";
+        headingWrap.append(category, title);
+
+        const severity = document.createElement("span");
+        severity.className = `diagnostic-severity ${finding.severity || "medium"}`;
+        severity.textContent = finding.severity || "medium";
+        head.append(headingWrap, severity);
+
+        const evidence = document.createElement("p");
+        evidence.textContent = finding.evidence || "";
+        const cause = document.createElement("p");
+        const causeLabel = document.createElement("strong");
+        causeLabel.textContent = "Possible cause: ";
+        cause.append(causeLabel, document.createTextNode(finding.cause || ""));
+
+        const recommendation = document.createElement("p");
+        const recommendationLabel = document.createElement("strong");
+        recommendationLabel.textContent = "What to review: ";
+        recommendation.append(
+          recommendationLabel,
+          document.createTextNode(finding.recommendation || "")
+        );
+        card.append(head, evidence, cause, recommendation);
+
+        if (Array.isArray(finding.affected) && finding.affected.length) {
+          const list = document.createElement("ul");
+          list.className = "diagnostic-affected";
+          finding.affected.forEach((item) => {
+            const entry = document.createElement("li");
+            if (typeof item === "string") {
+              entry.textContent = item;
+            } else if (item.session) {
+              const details = [
+                item.session,
+                item.room ? `Room: ${item.room}` : "",
+                typeof item.occupancy === "number" ? `${item.occupancy.toFixed(1)}% occupied` : "",
+                typeof item.alternatives === "number" ? `${item.alternatives} direct alternatives` : "",
+                Array.isArray(item.main_blockers) && item.main_blockers.length
+                  ? `Blockers: ${item.main_blockers.map(blocker => `${blocker.key.replaceAll("_", " ")} (${blocker.count})`).join(", ")}`
+                  : "",
+                item.detail || ""
+              ].filter(Boolean);
+              entry.textContent = details.join(" · ");
+            } else if (item.group && item.attendance_days) {
+              entry.textContent = `${item.group}: ${item.days} attendance days (${item.attendance_days.join(", ")})`;
+            } else if (item.group) {
+              entry.textContent = `${item.group}: ${item.distribution.map(day => `${day.day} ${day.sessions}`).join(", ")}`;
+            } else if (item.instructor) {
+              entry.textContent = `${item.instructor}: ${item.distribution.map(day => `${day.day} ${day.sessions}`).join(", ")}`;
+            } else {
+              entry.textContent = JSON.stringify(item);
+            }
+            list.append(entry);
+          });
+          card.append(list);
+        }
+        findings.append(card);
+      });
+
+      if (Array.isArray(diagnostics.limitations)) {
+        limitations.textContent = diagnostics.limitations.join(" ");
+      }
+    }
+    async function refreshQualityScore() {
+      if (!latestSchedule) return;
+      const saved = await api("/api/schedule");
+      latestSchedule.quality_score = saved.quality_score || null;
+      renderQualityScore(latestSchedule.quality_score);
+    }
     function renderSchedule(result) {
       latestSchedule = result;
+      renderQualityScore(result.quality_score);
       scheduleSwapSelection = [];
       const hasSelectedTerm = result.sessions.some(
         (session) => String(session.academic_term_id) === termSelect.value
@@ -797,6 +990,7 @@
           if (index !== -1) latestSchedule.sessions[index] = updated;
         });
         scheduleSwapSelection = [];
+        await refreshQualityScore();
         setStatus(document.getElementById("generateStatus"), "Sessions swapped and saved.", "success");
         updateScheduleSwapControls();
         renderScheduleView();
@@ -894,6 +1088,7 @@
             (item) => item.session_id === updated.session_id
           );
           latestSchedule.sessions[index] = updated;
+          await refreshQualityScore();
           setStatus(document.getElementById("generateStatus"), "Timetable session updated.", "success");
           renderScheduleView();
         } catch (error) {
@@ -914,6 +1109,7 @@
           (sessionId) => sessionId !== session.session_id
         );
         latestSchedule.scheduled_sessions = latestSchedule.sessions.length;
+        await refreshQualityScore();
         updateScheduleSwapControls();
         setStatus(document.getElementById("generateStatus"), "Session removed from the saved timetable.", "success");
         renderScheduleView();
