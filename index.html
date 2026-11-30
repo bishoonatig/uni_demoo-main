@@ -195,6 +195,7 @@
         </div>
         <div class="generator-bar">
           <div class="field"><label for="termSelect">View academic term</label><select id="termSelect"><option value="">Choose a term</option></select></div>
+          <div class="field"><label for="optimizerSelect">Optimizer / Algorithm</label><select id="optimizerSelect"></select></div>
           <button class="primary" id="generateButton" type="button" disabled>Generate all terms</button>
         </div>
         <div class="status" id="generateStatus" role="status">Generate once to schedule all terms together and avoid instructor or room conflicts.</div>
@@ -1321,6 +1322,19 @@
         }
       } catch (error) { setStatus(status, error.message, "error"); }
     });
+    async function loadOptimizers() {
+      try {
+        const optimizers = await api("/api/optimizers");
+        const select = document.getElementById("optimizerSelect");
+        if (select && Array.isArray(optimizers)) {
+          select.innerHTML = optimizers.map(opt =>
+            `<option value="${opt.id}" title="${opt.description}" ${opt.is_default ? "selected" : ""}>${opt.name}</option>`
+          ).join("");
+        }
+      } catch (e) {
+        console.warn("Could not fetch optimizers list:", e);
+      }
+    }
     document.getElementById("generateButton").addEventListener("click", async () => {
       const status = document.getElementById("generateStatus");
       const button = document.getElementById("generateButton");
@@ -1331,14 +1345,19 @@
       button.disabled = true;
       button.textContent = "Solving…";
       try {
-        const result = await api("/api/generate", { method: "POST" });
+        const optimizer = document.getElementById("optimizerSelect")?.value || "cp_sat";
+        const result = await api("/api/generate", {
+          method: "POST",
+          body: JSON.stringify({ optimizer })
+        });
         renderSchedule(result);
-        setStatus(status, `${result.scheduled_sessions} sessions scheduled across all terms and saved.`, "success");
+        const optLabel = result.optimizer_name ? ` using ${result.optimizer_name}` : "";
+        setStatus(status, `${result.scheduled_sessions} sessions scheduled${optLabel} and saved.`, "success");
       } catch (error) { setStatus(status, error.message, "error"); }
       finally { button.disabled = false; button.textContent = "Generate all terms"; }
     });
     renderFields();
-    Promise.all([refreshData(), api("/api/schedule")]).then(([, savedSchedule]) => {
+    Promise.all([refreshData(), api("/api/schedule"), loadOptimizers()]).then(([, savedSchedule]) => {
       if (savedSchedule.sessions.length) {
         if (savedSchedule.is_current) {
           renderSchedule(savedSchedule);

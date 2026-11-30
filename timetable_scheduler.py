@@ -6,7 +6,10 @@ import time as _time
 from collections import defaultdict
 from dataclasses import dataclass
 
-from ortools.sat.python import cp_model
+try:
+    from ortools.sat.python import cp_model
+except (ImportError, OSError):
+    cp_model = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +105,9 @@ def _worker_count() -> int:
     return min(max(os.cpu_count() or 4, 4), 8)
 
 
-def _make_solver(time_limit: float) -> cp_model.CpSolver:
+def _make_solver(time_limit: float) -> Any:
+    if cp_model is None:
+        raise ScheduleInfeasibleError("Google OR-Tools is not installed or available on this system.")
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = max(time_limit, 1.0)
     try:
@@ -261,6 +266,9 @@ def generate_schedule(
         for group_id in set(session.group_ids):
             sessions_by_group[group_id].append(session)
             weekly_group_courses[group_id].add(course_of(session))
+
+    if cp_model is None:
+        raise ScheduleInfeasibleError("Google OR-Tools is not installed or available on this system.")
 
     model = cp_model.CpModel()
     slot_variables: dict[int, dict[int, cp_model.IntVar]] = {}

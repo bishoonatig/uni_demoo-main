@@ -1,0 +1,29 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Sequence
+
+if TYPE_CHECKING:
+    from timetable_scheduler import Assignment, Room, Session, TimeSlot
+
+
+class BaseTimetableOptimizer(ABC):
+    """Abstract strategy for timetable generation optimizers."""
+
+    id: str = "base"
+    name: str = "Base Optimizer"
+    description: str = "Base optimizer interface."
+
+    @abstractmethod
+    def generate_schedule(
+        self,
+        sessions: Sequence[Session],
+        rooms: Sequence[Room],
+        time_slots: Sequence[TimeSlot],
+    ) -> list[Assignment]:
+        """Generate room and time slot assignments for all given sessions.
+
+        Must raise `ScheduleInfeasibleError` or `ScheduleTimeoutError` if no valid
+        schedule can be produced under the given academic constraints.
+        """
+        raise NotImplementedError
