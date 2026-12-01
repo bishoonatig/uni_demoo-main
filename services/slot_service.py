@@ -136,9 +136,11 @@ def replace_weekly_time_slots(values: dict[str, Any]) -> list[dict[str, Any]]:
                         SELECT 1 FROM timetable_sessions WHERE time_slot_id = ANY(%s)
                         UNION ALL
                         SELECT 1 FROM session_groups WHERE time_slot_id = ANY(%s)
+                        UNION ALL
+                        SELECT 1 FROM timetable_session_locks WHERE time_slot_id = ANY(%s)
                     )
                     """,
-                    (existing_ids, existing_ids),
+                    (existing_ids, existing_ids, existing_ids),
                 ).fetchone()[0]
                 if is_used:
                     raise HTTPException(

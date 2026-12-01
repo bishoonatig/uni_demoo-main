@@ -31,6 +31,7 @@ def load_saved_schedule_sessions(connection: psycopg.Connection) -> list[dict[st
                (ts.activity_type = 'LECTURE' AND NOT ts.is_online
                    AND COALESCE(i.friday_available, FALSE)) AS is_biweekly,
                ts.schedule_version,
+               (session_lock.time_slot_id IS NOT NULL) AS is_locked,
                COALESCE(
                    array_agg(sg.group_id ORDER BY sg.group_id)
                        FILTER (WHERE sg.group_id IS NOT NULL),
@@ -39,7 +40,12 @@ def load_saved_schedule_sessions(connection: psycopg.Connection) -> list[dict[st
         FROM timetable_sessions ts
         LEFT JOIN session_groups sg ON sg.session_id = ts.id
         LEFT JOIN instructors i ON i.id = ts.instructor_id
-        GROUP BY ts.id, i.name, i.friday_available
+        LEFT JOIN timetable_session_locks session_lock
+          ON session_lock.offering_id = ts.offering_id
+         AND session_lock.academic_term_id = ts.academic_term_id
+         AND session_lock.activity_type = ts.activity_type
+         AND session_lock.session_number = ts.session_number
+        GROUP BY ts.id, i.name, i.friday_available, session_lock.time_slot_id
         ORDER BY ts.academic_term_id, ts.id
         """
     ).fetchall()
@@ -57,7 +63,8 @@ def load_saved_schedule_sessions(connection: psycopg.Connection) -> list[dict[st
             "instructor_name": row[9],
             "is_biweekly": row[10],
             "schedule_version": row[11],
-            "group_ids": row[12],
+            "is_locked": row[12],
+            "group_ids": row[13],
         }
         for row in rows
     ]
@@ -103,8 +110,15 @@ def update_schedule_session(
         with connect() as connection:
             session = connection.execute(
                 """
-                SELECT ts.instructor_id, ts.activity_type, ts.is_online
+                SELECT ts.instructor_id, ts.activity_type, ts.is_online,
+                       ts.time_slot_id,
+                       (session_lock.time_slot_id IS NOT NULL) AS is_locked
                 FROM timetable_sessions ts
+                LEFT JOIN timetable_session_locks session_lock
+                  ON session_lock.offering_id = ts.offering_id
+                 AND session_lock.academic_term_id = ts.academic_term_id
+                 AND session_lock.activity_type = ts.activity_type
+                 AND session_lock.session_number = ts.session_number
                 WHERE ts.id = %s
                 FOR UPDATE OF ts
                 """,
@@ -112,7 +126,12 @@ def update_schedule_session(
             ).fetchone()
             if session is None:
                 raise HTTPException(status_code=404, detail="Scheduled session not found.")
-            instructor_id, activity_type, is_online = session
+            instructor_id, activity_type, is_online, current_time_slot_id, is_locked = session
+            if is_locked and update.time_slot_id != current_time_slot_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This session is locked to its current day and time. Unlock it before moving it.",
+                )
             instructor_id = (
                 update.instructor_id
                 if "instructor_id" in update.model_fields_set
@@ -145,10 +164,10 @@ def update_schedule_session(
                 seconded_lecture and not is_online,
             )
 
-            has_conflict = connection.execute(
+            conflicts = connection.execute(
                 """
-                SELECT EXISTS (
-                    SELECT 1
+                WITH overlapping_sessions AS (
+                    SELECT other.id, other.room_id, other.instructor_id
                     FROM timetable_sessions other
                     JOIN time_slots other_slot ON other_slot.id = other.time_slot_id
                     LEFT JOIN instructors other_instructor
@@ -174,26 +193,32 @@ def update_schedule_session(
                           ELSE other_slot.end_time
                       END
                       AND other_slot.start_time < %s
-                      AND (
-                          other.room_id = %s
-                          OR other.instructor_id = %s
-                          OR EXISTS (
-                              SELECT 1
-                              FROM session_groups current_group
-                              JOIN session_groups other_group
-                                  ON other_group.session_id = other.id
-                              JOIN student_groups current_students
-                                  ON current_students.id = current_group.group_id
-                              JOIN student_groups other_students
-                                  ON other_students.id = other_group.group_id
-                              WHERE current_group.session_id = %s
-                                AND current_students.academic_term_id
-                                    = other_students.academic_term_id
-                                AND current_students.group_number
-                                    = other_students.group_number
-                          )
-                      )
                 )
+                SELECT
+                    EXISTS (
+                        SELECT 1 FROM overlapping_sessions
+                        WHERE room_id = %s
+                    ) AS room_conflict,
+                    EXISTS (
+                        SELECT 1 FROM overlapping_sessions
+                        WHERE instructor_id = %s
+                    ) AS instructor_conflict,
+                    EXISTS (
+                        SELECT 1
+                        FROM overlapping_sessions other
+                        JOIN session_groups other_group
+                            ON other_group.session_id = other.id
+                        JOIN student_groups other_students
+                            ON other_students.id = other_group.group_id
+                        JOIN session_groups current_group
+                            ON current_group.session_id = %s
+                        JOIN student_groups current_students
+                            ON current_students.id = current_group.group_id
+                        WHERE current_students.academic_term_id
+                            = other_students.academic_term_id
+                          AND current_students.group_number
+                            = other_students.group_number
+                    ) AS group_conflict
                 """,
                 (
                     update.time_slot_id,
@@ -203,11 +228,19 @@ def update_schedule_session(
                     instructor_id,
                     session_id,
                 ),
-            ).fetchone()[0]
-            if has_conflict:
+            ).fetchone()
+            room_conflict, instructor_conflict, group_conflict = conflicts
+            conflict_messages = []
+            if room_conflict:
+                conflict_messages.append("No room is available for this period.")
+            if instructor_conflict:
+                conflict_messages.append("The instructor is already teaching during this period.")
+            if group_conflict:
+                conflict_messages.append("The student group already has a session during this period.")
+            if conflict_messages:
                 raise HTTPException(
                     status_code=409,
-                    detail="That period conflicts with this room, instructor, or student group.",
+                    detail=" ".join(conflict_messages),
                 )
 
             group_ids = [
@@ -260,6 +293,22 @@ def delete_schedule_session(session_id: int) -> dict[str, int]:
     """Delete a single scheduled session."""
     try:
         with connect() as connection:
+            locked = connection.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM timetable_sessions ts
+                    JOIN timetable_session_locks lock_row
+                      ON lock_row.offering_id = ts.offering_id
+                     AND lock_row.academic_term_id = ts.academic_term_id
+                     AND lock_row.activity_type = ts.activity_type
+                     AND lock_row.session_number = ts.session_number
+                    WHERE ts.id = %s
+                )
+                """,
+                (session_id,),
+            ).fetchone()[0]
+            if locked:
+                raise HTTPException(status_code=409, detail="Unlock this session before removing it.")
             deleted = connection.execute(
                 "DELETE FROM timetable_sessions WHERE id = %s RETURNING id",
                 (session_id,),
@@ -291,7 +340,14 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
                 """
                 SELECT ts.id, ts.instructor_id, ts.activity_type,
                        ts.room_id, ts.is_online, ts.time_slot_id,
-                       ts.academic_term_id
+                       ts.academic_term_id,
+                       EXISTS (
+                           SELECT 1 FROM timetable_session_locks lock_row
+                           WHERE lock_row.offering_id = ts.offering_id
+                             AND lock_row.academic_term_id = ts.academic_term_id
+                             AND lock_row.activity_type = ts.activity_type
+                             AND lock_row.session_number = ts.session_number
+                       ) AS is_locked
                 FROM timetable_sessions ts
                 WHERE ts.id = ANY(%s)
                 ORDER BY ts.id
@@ -311,6 +367,7 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
                     "is_online": row[4],
                     "time_slot_id": row[5],
                     "academic_term_id": row[6],
+                    "is_locked": row[7],
                 }
                 for row in rows
             }
@@ -337,6 +394,11 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
 
             first = sessions[update.first_session_id]
             second = sessions[update.second_session_id]
+            if update.swap_time and (first["is_locked"] or second["is_locked"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail="A locked session cannot change time through a swap. Unlock it first.",
+                )
             proposed = {
                 first["id"]: {
                     "room_id": second["room_id"] if update.swap_room else first["room_id"],
@@ -487,85 +549,51 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
                     detail="The swapped sessions would conflict with each other.",
                 )
 
+            # Remove the group links before changing the session time slots because
+            # the database trigger validates each session_groups.time_slot_id against
+            # the parent timetable_sessions.time_slot_id.
             connection.execute(
                 "DELETE FROM session_groups WHERE session_id = ANY(%s)",
                 (session_ids,),
             )
-            cursor = connection.cursor()
-            if update.swap_time:
-                temporary_slots: dict[int, int] = {}
-                for session_id in session_ids:
-                    session = sessions[session_id]
-                    excluded_temporary_slots = {
-                        temporary_slot
-                        for other_id, temporary_slot in temporary_slots.items()
-                        if (
-                            sessions[other_id]["academic_term_id"]
-                            == session["academic_term_id"]
-                            and sessions[other_id]["instructor_id"]
-                            == session["instructor_id"]
-                        )
-                    }
-                    temporary_slot = connection.execute(
-                        """
-                        SELECT slot.id
-                        FROM time_slots slot
-                        WHERE NOT (slot.id = ANY(%s))
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM timetable_sessions occupied
-                              WHERE occupied.id <> ALL(%s)
-                                AND occupied.academic_term_id = %s
-                                AND occupied.instructor_id = %s
-                                AND occupied.time_slot_id = slot.id
-                          )
-                        ORDER BY slot.id
-                        LIMIT 1
-                        """,
-                        (
-                            list(excluded_temporary_slots),
-                            session_ids,
-                            session["academic_term_id"],
-                            session["instructor_id"],
-                        ),
-                    ).fetchone()
-                    if temporary_slot is None:
-                        raise HTTPException(
-                            status_code=409,
-                            detail=(
-                                "There is no free temporary period to safely swap these "
-                                "sessions. Move one session to a free period first."
-                            ),
-                        )
-                    temporary_slots[session_id] = temporary_slot[0]
 
-                for session_id in session_ids:
-                    cursor.execute(
-                        "UPDATE timetable_sessions SET time_slot_id = %s WHERE id = %s",
-                        (temporary_slots[session_id], session_id),
-                    )
+            # Update both sessions in one statement. The previous implementation
+            # moved each session to a temporary free slot first. That made a valid
+            # two-session swap fail whenever the timetable had no spare period.
+            # A single CASE update performs the swap atomically without a temporary slot.
+            connection.execute(
+                """
+                UPDATE timetable_sessions
+                SET room_id = CASE id
+                        WHEN %s THEN %s
+                        WHEN %s THEN %s
+                        ELSE room_id
+                    END,
+                    time_slot_id = CASE id
+                        WHEN %s THEN %s
+                        WHEN %s THEN %s
+                        ELSE time_slot_id
+                    END
+                WHERE id = ANY(%s)
+                """,
+                (
+                    first["id"], proposed[first["id"]]["room_id"],
+                    second["id"], proposed[second["id"]]["room_id"],
+                    first["id"], proposed[first["id"]]["time_slot_id"],
+                    second["id"], proposed[second["id"]]["time_slot_id"],
+                    session_ids,
+                ),
+            )
 
+            # Restore each session's group links using its new time slot.
             for session_id in session_ids:
-                assignment = proposed[session_id]
-                cursor.execute(
-                    """
-                    UPDATE timetable_sessions
-                    SET room_id = %s, time_slot_id = %s
-                    WHERE id = %s
-                    """,
-                    (
-                        assignment["room_id"],
-                        assignment["time_slot_id"] if update.swap_time else sessions[session_id]["time_slot_id"],
-                        session_id,
-                    ),
-                )
-                cursor.executemany(
+                connection.executemany(
                     """
                     INSERT INTO session_groups (session_id, time_slot_id, group_id)
                     VALUES (%s, %s, %s)
                     """,
                     [
-                        (session_id, assignment["time_slot_id"], group_id)
+                        (session_id, proposed[session_id]["time_slot_id"], group_id)
                         for group_id in group_ids[session_id]
                     ],
                 )
@@ -585,3 +613,64 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
             ) from error
         raise
     return {"sessions": updated_sessions}
+
+
+def set_schedule_session_lock(session_id: int, locked: bool) -> dict[str, Any]:
+    """Lock or unlock a session's current day/time as a persistent generation constraint."""
+    try:
+        with connect() as connection:
+            session = connection.execute(
+                """
+                SELECT offering_id, academic_term_id, activity_type,
+                       session_number, time_slot_id
+                FROM timetable_sessions
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (session_id,),
+            ).fetchone()
+            if session is None:
+                raise HTTPException(status_code=404, detail="Scheduled session not found.")
+            offering_id, term_id, activity_type, session_number, time_slot_id = session
+            if locked:
+                connection.execute(
+                    """
+                    INSERT INTO timetable_session_locks
+                        (offering_id, academic_term_id, activity_type, session_number, time_slot_id)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (offering_id, academic_term_id, activity_type, session_number)
+                    DO NOTHING
+                    """,
+                    (offering_id, term_id, activity_type, session_number, time_slot_id),
+                )
+            else:
+                connection.execute(
+                    """
+                    DELETE FROM timetable_session_locks
+                    WHERE offering_id = %s AND academic_term_id = %s
+                      AND activity_type = %s AND session_number = %s
+                    """,
+                    (offering_id, term_id, activity_type, session_number),
+                )
+            return next(
+                item for item in load_saved_schedule_sessions(connection)
+                if item["session_id"] == session_id
+            )
+    except HTTPException:
+        raise
+    except Exception as error:
+        if psycopg and isinstance(error, psycopg.Error):
+            diag_msg = getattr(error, "diag", None)
+            msg = getattr(diag_msg, "message_primary", None) if diag_msg else str(error)
+            raise HTTPException(
+                status_code=503, detail=f"Could not update the session lock: {msg or 'database error'}"
+            ) from error
+        raise
+
+
+def lock_schedule_session(session_id: int) -> dict[str, Any]:
+    return set_schedule_session_lock(session_id, True)
+
+
+def unlock_schedule_session(session_id: int) -> dict[str, Any]:
+    return set_schedule_session_lock(session_id, False)

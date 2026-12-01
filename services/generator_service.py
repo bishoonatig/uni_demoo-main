@@ -96,6 +96,14 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
                 groups_by_course_term.setdefault(
                     (course_id, academic_term_id), []
                 ).append((group_id, student_count))
+            locked_rows = connection.execute(
+                """
+                SELECT offering_id, academic_term_id, activity_type,
+                       session_number, time_slot_id
+                FROM timetable_session_locks
+                ORDER BY offering_id, activity_type, session_number
+                """
+            ).fetchall()
             room_rows = connection.execute(
                 "SELECT id, capacity, room_type FROM rooms ORDER BY id"
             ).fetchall()
@@ -183,10 +191,36 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
 
         time_slots = [TimeSlot(*row) for row in slot_rows]
         ensure_schedule_load_fits_slots(sessions, time_slots)
+        session_id_by_lock_key = {
+            (offering_id, academic_term_id, activity_type.upper(), session_number): session_id
+            for session_id, (offering_id, academic_term_id, session_number, activity_type)
+            in metadata.items()
+        }
+        locked_time_slots: dict[int, int] = {}
+        unmatched_locks = []
+        for offering_id, academic_term_id, activity_type, session_number, time_slot_id in locked_rows:
+            key = (offering_id, academic_term_id, activity_type, session_number)
+            session_id = session_id_by_lock_key.get(key)
+            if session_id is None:
+                unmatched_locks.append(
+                    f"offering {offering_id} / {activity_type} #{session_number}"
+                )
+            else:
+                locked_time_slots[session_id] = time_slot_id
+        if unmatched_locks:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Some saved session locks no longer match the current course offering "
+                    "session counts: " + ", ".join(unmatched_locks) + ". Unlock or restore those sessions before generating."
+                ),
+            )
+
         assignments = optimizer.generate_schedule(
             sessions,
             [Room(*row) for row in room_rows],
             time_slots,
+            locked_time_slots=locked_time_slots,
         )
 
         sessions_by_id = {

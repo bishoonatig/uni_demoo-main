@@ -72,7 +72,7 @@ except (ImportError, Exception):
                 return getattr(self._conn, name)
 
         class Psycopg2ConnectionPool:
-            """Thread-safe pool adapter for psycopg2."""
+            """Thread-safe psycopg2 pool that validates and discards stale connections."""
 
             def __init__(self, conninfo: str, min_size: int = 1, max_size: int = 10, **kwargs: Any):
                 self.conninfo = conninfo
@@ -93,27 +93,99 @@ except (ImportError, Exception):
                     self._pool.closeall()
                     self._pool = None
 
+            @staticmethod
+            def _check_connection(raw_conn: Any) -> None:
+                """Run a lightweight query so dead idle SSL sockets are detected on checkout."""
+                if raw_conn.closed:
+                    raise psycopg.InterfaceError("PostgreSQL connection is already closed")
+                cursor = raw_conn.cursor()
+                try:
+                    cursor.execute("SELECT 1")
+                    cursor.fetchone()
+                finally:
+                    cursor.close()
+                # The health-check SELECT starts a transaction with autocommit disabled.
+                raw_conn.rollback()
+
+            @staticmethod
+            def _is_connection_failure(error: Exception, raw_conn: Any) -> bool:
+                if getattr(raw_conn, "closed", 0):
+                    return True
+                connection_error_types = tuple(
+                    error_type
+                    for error_type in (
+                        getattr(psycopg, "OperationalError", None),
+                        getattr(psycopg, "InterfaceError", None),
+                    )
+                    if isinstance(error_type, type)
+                )
+                if connection_error_types and isinstance(error, connection_error_types):
+                    return True
+                try:
+                    from psycopg2.extensions import TRANSACTION_STATUS_UNKNOWN
+                    return raw_conn.get_transaction_status() == TRANSACTION_STATUS_UNKNOWN
+                except Exception:
+                    return True
+
+            def _get_healthy_connection(self) -> Any:
+                if self._pool is None:
+                    self.open()
+                assert self._pool is not None
+
+                # One retry is enough to replace a stale connection without hiding
+                # persistent authentication, network, or provider-side failures.
+                last_error: Exception | None = None
+                for attempt in range(2):
+                    raw_conn = self._pool.getconn()
+                    try:
+                        self._check_connection(raw_conn)
+                        return raw_conn
+                    except Exception as error:
+                        last_error = error
+                        self._pool.putconn(raw_conn, close=True)
+                        if attempt == 1:
+                            raise
+                assert last_error is not None
+                raise last_error
+
             @contextmanager
             def connection(self) -> Iterator[Psycopg2ConnectionWrapper]:
                 if self._pool is None:
                     self.open()
                 assert self._pool is not None
-                raw_conn = self._pool.getconn()
+                raw_conn = self._get_healthy_connection()
+                discard_connection = False
                 try:
                     wrapped = Psycopg2ConnectionWrapper(raw_conn)
-                    yield wrapped
-                    wrapped.commit()
-                except Exception:
-                    raw_conn.rollback()
-                    raise
+                    try:
+                        yield wrapped
+                        wrapped.commit()
+                    except Exception as error:
+                        discard_connection = self._is_connection_failure(error, raw_conn)
+                        try:
+                            raw_conn.rollback()
+                        except Exception:
+                            discard_connection = True
+                        raise
                 finally:
-                    self._pool.putconn(raw_conn)
+                    # Never put a broken socket back into the pool.
+                    if getattr(raw_conn, "closed", 0):
+                        discard_connection = True
+                    self._pool.putconn(raw_conn, close=discard_connection)
 
         ConnectionPool = Psycopg2ConnectionPool  # type: ignore[misc, assignment]
     except ImportError:
         psycopg = None  # type: ignore[assignment]
         ConnectionPool = None  # type: ignore[misc, assignment]
         PoolTimeout = Exception  # type: ignore[misc, assignment]
+
+
+def _check_psycopg3_connection(connection: Any) -> None:
+    """Validate a pooled psycopg 3 connection before it is handed to a request."""
+    cursor = connection.execute("SELECT 1")
+    cursor.close()
+    # Leave the connection idle; don't leak the health-check transaction to the caller.
+    connection.rollback()
 
 
 connection_pool = (
@@ -123,6 +195,7 @@ connection_pool = (
         max_size=10,
         timeout=10,
         open=False,
+        **({"check": _check_psycopg3_connection} if USE_PSYCOPG3 else {}),
     )
     if (DATABASE_URL and ConnectionPool is not None and not DATABASE_URL.startswith("paste_"))
     else None
@@ -179,6 +252,22 @@ def apply_schema_migrations(connection: Any) -> None:
         CREATE UNIQUE INDEX IF NOT EXISTS student_groups_course_term_group_number_key
         ON student_groups (course_id, academic_term_id, group_number)
         WHERE course_id IS NOT NULL AND academic_term_id IS NOT NULL
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS timetable_session_locks (
+            id BIGSERIAL PRIMARY KEY,
+            offering_id BIGINT NOT NULL REFERENCES course_offerings(id) ON DELETE CASCADE,
+            academic_term_id BIGINT NOT NULL REFERENCES academic_terms(id) ON DELETE CASCADE,
+            activity_type VARCHAR(20) NOT NULL CHECK (activity_type IN ('LECTURE', 'SECTION', 'LAB')),
+            session_number INTEGER NOT NULL CHECK (session_number > 0),
+            time_slot_id BIGINT NOT NULL REFERENCES time_slots(id) ON DELETE RESTRICT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (offering_id, academic_term_id, activity_type, session_number)
+        )
+    """)
+    connection.execute("""
+        CREATE INDEX IF NOT EXISTS timetable_session_locks_time_slot_idx
+        ON timetable_session_locks (time_slot_id)
     """)
     connection.commit()
 

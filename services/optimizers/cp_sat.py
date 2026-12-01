@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Mapping, Sequence
 
 from services.optimizers.base import BaseTimetableOptimizer
 from services.optimizers.registry import register_optimizer
@@ -25,7 +25,8 @@ class CPSATOptimizer(BaseTimetableOptimizer):
         sessions: Sequence[Session],
         rooms: Sequence[Room],
         time_slots: Sequence[TimeSlot],
+        locked_time_slots: Mapping[int, int] | None = None,
     ) -> list[Assignment]:
         from timetable_scheduler import generate_schedule
 
-        return generate_schedule(sessions, rooms, time_slots)
+        return generate_schedule(sessions, rooms, time_slots, locked_time_slots=locked_time_slots)

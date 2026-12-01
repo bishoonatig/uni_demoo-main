@@ -5,7 +5,7 @@ import os
 import time as _time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 try:
     from ortools.sat.python import cp_model
@@ -158,7 +158,10 @@ def _assign_rooms(
 
 
 def generate_schedule(
-    sessions: list[Session], rooms: list[Room], time_slots: list[TimeSlot]
+    sessions: list[Session],
+    rooms: list[Room],
+    time_slots: list[TimeSlot],
+    locked_time_slots: Mapping[int, int] | None = None,
 ) -> list[Assignment]:
     """Assign each session a compatible room and time without resource conflicts."""
     if not sessions:
@@ -166,6 +169,13 @@ def generate_schedule(
 
     started = _time.monotonic()
     deadline = started + MAX_SOLVE_SECONDS
+    locked_time_slots = dict(locked_time_slots or {})
+    unknown_locked_sessions = set(locked_time_slots) - {session.session_id for session in sessions}
+    if unknown_locked_sessions:
+        raise ScheduleInfeasibleError(
+            "Some locked timetable sessions no longer exist in the current offerings. "
+            "Review or remove those locks before generating again."
+        )
 
     slots_by_day: dict[int, list[TimeSlot]] = {}
     for slot in time_slots:
@@ -209,7 +219,19 @@ def generate_schedule(
             eligible_slots = [
                 slot for slot in eligible_slots if slot.time_slot_id in second_slots
             ]
+        locked_slot_id = locked_time_slots.get(session.session_id)
+        if locked_slot_id is not None:
+            eligible_slots = [
+                slot for slot in eligible_slots
+                if slot.time_slot_id == locked_slot_id
+            ]
         if not eligible_slots:
+            if locked_slot_id is not None:
+                raise ScheduleInfeasibleError(
+                    f"Locked session {session.session_id} cannot be placed in its saved "
+                    "period under the current teaching rules. Unlock it or choose a "
+                    "different period."
+                )
             detail = (
                 f"Session {session.session_id} has no eligible teaching slots; "
                 "Friday is available only to seconded instructors."
