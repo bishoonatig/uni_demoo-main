@@ -21,10 +21,12 @@ class BaseTimetableOptimizer(ABC):
         rooms: Sequence[Room],
         time_slots: Sequence[TimeSlot],
         locked_time_slots: Mapping[int, int] | None = None,
+        locked_room_ids: Mapping[int, int] | None = None,
     ) -> list[Assignment]:
         """Generate room and time slot assignments for all given sessions.
 
         `locked_time_slots` maps generated session IDs to fixed time-slot IDs.
+        `locked_room_ids` maps generated session IDs to fixed physical room IDs.
         Must raise `ScheduleInfeasibleError` or `ScheduleTimeoutError` if no valid
         schedule can be produced under the given academic constraints.
         """

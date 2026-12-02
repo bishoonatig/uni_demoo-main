@@ -26,7 +26,14 @@ class CPSATOptimizer(BaseTimetableOptimizer):
         rooms: Sequence[Room],
         time_slots: Sequence[TimeSlot],
         locked_time_slots: Mapping[int, int] | None = None,
+        locked_room_ids: Mapping[int, int] | None = None,
     ) -> list[Assignment]:
         from timetable_scheduler import generate_schedule
 
-        return generate_schedule(sessions, rooms, time_slots, locked_time_slots=locked_time_slots)
+        return generate_schedule(
+            sessions,
+            rooms,
+            time_slots,
+            locked_time_slots=locked_time_slots,
+            locked_room_ids=locked_room_ids,
+        )

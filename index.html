@@ -107,25 +107,58 @@
     .status { min-height: 20px; color: var(--muted); font-size: 12px; }
     .status.error { color: var(--coral); }
     .status.success { color: var(--green-dark); }
+    .generation-progress { margin: 10px 0 4px; }
+    .generation-progress[hidden] { display: none; }
+    .generation-progress-label { display: block; margin-bottom: 7px; color: var(--green-dark); font-size: 12px; font-weight: 650; }
+    .generation-progress-track { height: 8px; overflow: hidden; border-radius: 999px; background: #e5eee9; }
+    .generation-progress-indicator { width: 38%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--green), var(--lime)); animation: generation-loading 1.25s ease-in-out infinite; }
+    @keyframes generation-loading { from { transform: translateX(-110%); } to { transform: translateX(290%); } }
+    @media (prefers-reduced-motion: reduce) { .generation-progress-indicator { animation-duration: 3s; } }
     .schedule-wrap { overflow: auto; margin-top: 12px; border: 1px solid #cbd8d1; border-radius: 8px; background: white; box-shadow: 0 8px 22px rgba(23, 37, 34, .06); }
     .result-tabs { display: flex; gap: 8px; margin-top: 18px; border-bottom: 1px solid var(--line); }
     .result-tab { min-height: 38px; padding: 8px 14px; border: 0; border-bottom: 3px solid transparent; background: transparent; color: var(--muted); font-weight: 700; }
     .result-tab[aria-selected="true"] { border-bottom-color: var(--green); color: var(--green-dark); }
     .result-tab:disabled { cursor: not-allowed; opacity: .45; }
     .result-panel[hidden] { display: none; }
-    .quality-overview { display: grid; grid-template-columns: minmax(160px, .65fr) minmax(0, 2fr); gap: 16px; margin-top: 18px; }
-    .quality-score-card, .quality-category, .quality-metric { border: 1px solid var(--line); border-radius: 6px; background: white; padding: 14px; }
-    .quality-score { font: 600 34px Georgia, serif; color: var(--green-dark); margin: 7px 0; }
+    .quality-overview { display: grid; grid-template-columns: minmax(210px, .75fr) minmax(0, 2.25fr); gap: 14px; margin-top: 18px; }
+    .quality-score-card, .quality-category, .quality-metric, .quality-method { border: 1px solid var(--line); border-radius: 7px; background: white; padding: 15px; }
+    .quality-score-card { display: flex; flex-direction: column; justify-content: center; min-height: 150px; }
+    .quality-score { font: 600 36px Georgia, serif; color: var(--green-dark); margin: 9px 0; }
+    .quality-score-note { margin-top: 4px; }
     .quality-categories { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-    .quality-category strong { display: block; margin: 6px 0; font-size: 20px; }
-    .quality-category span, .quality-explanation { color: var(--muted); font-size: 11px; line-height: 1.5; }
-    .quality-metrics { display: grid; gap: 9px; margin-top: 14px; }
-    .quality-metric { display: grid; grid-template-columns: minmax(160px, 1fr) 65px 55px; gap: 10px; align-items: start; }
-    .quality-metric strong { display: block; font-size: 12px; }
+    .quality-category { min-width: 0; }
+    .quality-category-top, .quality-metric-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .quality-category strong { display: block; margin: 9px 0 5px; font-size: 23px; font-variant-numeric: tabular-nums; }
+    .quality-category span, .quality-explanation { color: var(--muted); font-size: 12px; line-height: 1.55; }
+    .quality-status { display: inline-flex; align-items: center; border-radius: 999px; padding: 3px 8px; background: #edf2ef; color: #52635c; font-size: 10px; font-weight: 750; white-space: nowrap; text-transform: uppercase; letter-spacing: .35px; }
+    .quality-status.complete { background: #e5f2eb; color: #176b56; }
+    .quality-status.not_applicable { background: #f0f1ef; color: #69736e; }
+    .quality-status.incomplete { background: #fff0e9; color: #a34d31; }
+    .quality-category-weight { display: block; margin-top: 8px; color: var(--muted); font-size: 11px; }
+    .quality-section-title { margin: 22px 0 9px; font: 500 20px Georgia, serif; }
+    .quality-category-section { margin-top: 15px; }
+    .quality-category-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+    .quality-category-heading h4 { margin: 0; font-size: 14px; }
+    .quality-category-heading span { color: var(--muted); font-size: 11px; }
+    .quality-metrics { display: grid; gap: 8px; }
+    .quality-metric { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 7px 12px; align-items: center; }
+    .quality-metric strong { display: block; font-size: 13px; }
     .quality-metric .quality-explanation { grid-column: 1 / -1; }
-    .quality-value { text-align: right; font-weight: 750; font-variant-numeric: tabular-nums; }
-    .quality-weight { color: var(--muted); text-align: right; font-size: 11px; }
-    .quality-assumptions { margin: 14px 0 0; padding-left: 18px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+    .quality-value { text-align: right; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .quality-weight { color: var(--muted); text-align: right; font-size: 11px; white-space: nowrap; }
+    .quality-callout { margin-top: 14px; padding: 12px 14px; border: 1px solid #d9e3dd; border-left: 4px solid #9aaea2; border-radius: 5px; background: #f8faf8; }
+    .quality-callout strong { display: block; margin-bottom: 4px; font-size: 12px; }
+    .quality-callout p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+    .quality-findings { display: grid; gap: 8px; }
+    .quality-finding { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px 12px; align-items: start; border: 1px solid var(--line); border-radius: 6px; background: white; padding: 13px 15px; }
+    .quality-finding strong { font-size: 13px; }
+    .quality-finding .quality-explanation { grid-column: 1 / -1; }
+    .quality-severity { color: var(--muted); font-size: 10px; font-weight: 750; text-transform: uppercase; }
+    .quality-method { margin-top: 15px; }
+    .quality-method summary { cursor: pointer; font-size: 12px; font-weight: 750; color: var(--green-dark); }
+    .quality-assumptions { margin: 10px 0 0; padding-left: 18px; color: var(--muted); font-size: 11px; line-height: 1.65; }
+    @media (max-width: 900px) { .quality-overview { grid-template-columns: 1fr; } }
+    @media (max-width: 680px) { .quality-categories { grid-template-columns: 1fr; } }
     .schedule-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 18px; }
     .schedule-toolbar .field { min-width: 190px; flex: 1; }
     .schedule-table { min-width: 820px; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
@@ -161,9 +194,6 @@
       .generator { grid-row: 1; }
     }
     @media (max-width: 560px) {
-      .quality-overview { grid-template-columns: 1fr; }
-      .quality-categories { grid-template-columns: 1fr; }
-      .quality-metric { grid-template-columns: minmax(0, 1fr) 48px 45px; }
       .topbar { align-items: flex-start; padding-inline: 16px; }
       .connection { font-size: 11px; }
       .page-heading { align-items: flex-start; flex-direction: column; }
@@ -220,6 +250,10 @@
           <button class="primary" id="generateButton" type="button" disabled>Generate all terms</button>
         </div>
         <div class="status" id="generateStatus" role="status">Generate once to schedule all terms together and avoid instructor or room conflicts.</div>
+        <div class="generation-progress" id="generationProgress" role="progressbar" aria-label="Timetable generation in progress" aria-valuetext="Generating timetable" hidden>
+          <span class="generation-progress-label">Generating your timetable…</span>
+          <div class="generation-progress-track" aria-hidden="true"><div class="generation-progress-indicator"></div></div>
+        </div>
         <div class="result-tabs" role="tablist" aria-label="Timetable results">
           <button class="result-tab" id="scheduleTab" type="button" role="tab" aria-selected="true" aria-controls="schedulePanel">Schedule</button>
           <button class="result-tab" id="qualityTab" type="button" role="tab" aria-selected="false" aria-controls="qualityPanel" disabled>Quality Assessment</button>
@@ -709,15 +743,36 @@
       const tab = document.getElementById("qualityTab");
       const host = document.getElementById("qualityAssessment");
       tab.disabled = !quality;
+
       if (!quality) {
         host.className = "empty";
-        host.replaceChildren(document.createElement("strong"), document.createTextNode("Generate or load a timetable to assess it."));
-        host.firstElementChild.textContent = "No quality assessment yet";
+        const title = document.createElement("strong");
+        title.textContent = "No quality assessment yet";
+        host.replaceChildren(title, document.createTextNode("Generate or load a timetable to assess it."));
         setResultTab("schedule");
         return;
       }
-      const heading = document.createElement("div");
-      heading.className = "quality-overview";
+
+      const categoryLabels = {
+        students: "Student Experience",
+        instructors: "Instructor Experience",
+        university: "University Resource Utilization"
+      };
+      const categoryOrder = ["students", "instructors", "university"];
+      const components = Array.isArray(quality.components) ? quality.components : [];
+      const categories = quality.stakeholder_categories || {};
+      const weights = quality.stakeholder_weights || {};
+
+      const makeStatus = (status) => {
+        const badge = document.createElement("span");
+        badge.className = `quality-status ${status || "incomplete"}`;
+        badge.textContent = (status || "unknown").replaceAll("_", " ");
+        return badge;
+      };
+
+      const overview = document.createElement("div");
+      overview.className = "quality-overview";
+
       const scoreCard = document.createElement("div");
       scoreCard.className = "quality-score-card";
       const scoreLabel = document.createElement("span");
@@ -725,91 +780,191 @@
       scoreLabel.textContent = "Overall quality";
       const score = document.createElement("div");
       score.className = "quality-score";
-      score.textContent = quality.score_percent == null ? "Incomplete" : `${Number(quality.score_percent).toFixed(1)}%`;
-      const scoreNote = document.createElement("div");
-      scoreNote.className = "quality-explanation";
-      scoreNote.textContent = quality.status === "complete" ? "Assessment complete" : "Some required data is unavailable; no overall score is reported.";
+      const scoreNote = document.createElement("p");
+      scoreNote.className = "quality-explanation quality-score-note";
+
+      if (quality.score_percent == null) {
+        score.textContent = "Not available";
+        const incompleteCategories = categoryOrder.filter(
+          key => categories[key]?.status !== "complete"
+        );
+        const hasNotApplicable = incompleteCategories.some(
+          key => categories[key]?.status === "not_applicable"
+        );
+        scoreNote.textContent = hasNotApplicable
+          ? "A stakeholder category has no applicable metric, so the weighted overall score cannot be calculated."
+          : "A stakeholder category is incomplete, so the weighted overall score is withheld.";
+      } else {
+        score.textContent = `${Number(quality.score_percent).toFixed(1)}%`;
+        scoreNote.textContent = "All three stakeholder categories have valid scores.";
+      }
       scoreCard.append(scoreLabel, score, scoreNote);
+
       const categoryHost = document.createElement("div");
       categoryHost.className = "quality-categories";
-      const categoryLabels = { students: "Students", instructors: "Instructors", university: "University" };
-      Object.entries(quality.stakeholder_categories || {}).forEach(([key, category]) => {
+      categoryOrder.forEach(key => {
+        const category = categories[key] || {};
         const card = document.createElement("div");
         card.className = "quality-category";
+
+        const top = document.createElement("div");
+        top.className = "quality-category-top";
         const label = document.createElement("span");
         label.textContent = categoryLabels[key] || key;
+        top.append(label, makeStatus(category.status));
+
         const value = document.createElement("strong");
-        value.textContent = category.score == null ? "—" : `${Number(category.score).toFixed(1)}%`;
-        const status = document.createElement("span");
-        const categoryWeight = quality.stakeholder_weights?.[key];
-        status.textContent = `${categoryWeight == null ? "" : `${categoryWeight}% stakeholder weight · `}${category.status === "complete" ? "Complete" : category.status === "not_applicable" ? "Not applicable" : "Incomplete"}${category.reweighted ? " · N/A weight redistributed" : ""}`;
-        card.append(label, value, status);
+        value.textContent = category.score == null
+          ? "—"
+          : `${Number(category.score).toFixed(1)}%`;
+
+        const weight = document.createElement("span");
+        weight.className = "quality-category-weight";
+        weight.textContent = `${weights[key] ?? "—"}% of overall score`;
+
+        const note = document.createElement("span");
+        if (category.status === "not_applicable") {
+          note.textContent = "No applicable metric is available for this category in the current timetable.";
+        } else if (category.status === "incomplete") {
+          note.textContent = "Required data is missing or invalid; this category cannot be scored reliably.";
+        } else if (category.reweighted) {
+          note.textContent = "Applicable metrics scored; remaining metrics were reweighted within this category.";
+        } else {
+          note.textContent = "All metrics in this category were assessed.";
+        }
+        card.append(top, value, weight, note);
         categoryHost.append(card);
       });
-      heading.append(scoreCard, categoryHost);
-      const metrics = document.createElement("div");
-      metrics.className = "quality-metrics";
-      (quality.components || []).forEach((component) => {
-        const row = document.createElement("div");
-        row.className = "quality-metric";
-        const label = document.createElement("strong");
-        label.textContent = component.label;
-        const value = document.createElement("div");
-        value.className = "quality-value";
-        value.textContent = component.score == null ? "—" : `${Number(component.score).toFixed(1)}%`;
-        const weight = document.createElement("div");
-        weight.className = "quality-weight";
-        weight.textContent = `${component.weight}%`;
-        const explanation = document.createElement("div");
-        explanation.className = "quality-explanation";
-        explanation.textContent = `${component.status.replaceAll("_", " ")} · ${component.explanation}`;
-        row.append(label, value, weight, explanation);
-        metrics.append(row);
-      });
-      const diagnosticHeading = document.createElement("h3");
-      diagnosticHeading.textContent = "Quality findings";
-      diagnosticHeading.style.margin = "20px 0 8px";
-      const findings = document.createElement("div");
-      findings.className = "quality-metrics";
-      const diagnosticItems = quality.diagnostics?.findings || [];
-      if (!diagnosticItems.length) {
-        const clear = document.createElement("div");
-        clear.className = "quality-explanation";
-        clear.textContent = "No metric is currently below the 70% diagnostic threshold.";
-        findings.append(clear);
-      } else {
-        diagnosticItems.forEach((finding) => {
-          const item = document.createElement("div");
-          item.className = "quality-metric";
+      overview.append(scoreCard, categoryHost);
+      host.replaceChildren(overview);
+
+      if (quality.score_percent == null) {
+        const callout = document.createElement("div");
+        callout.className = "quality-callout";
+        const title = document.createElement("strong");
+        title.textContent = "Why is there no overall score?";
+        const paragraph = document.createElement("p");
+        const unavailable = categoryOrder
+          .filter(key => categories[key]?.status !== "complete")
+          .map(key => `${categoryLabels[key]} (${categories[key]?.status?.replaceAll("_", " ") || "unknown"})`);
+        paragraph.textContent = `The overall formula is 33% Student Experience + 33% Instructor Experience + 34% University Resource Utilization. Every category must have a valid score. Currently unavailable: ${unavailable.join(", ") || "category data"}. Individual completed categories and metrics are still shown below.`;
+        callout.append(title, paragraph);
+        host.append(callout);
+      }
+
+      const metricGroups = [
+        { key: "students", title: "Student Experience", note: "33% of the overall assessment" },
+        { key: "instructors", title: "Instructor Experience", note: "33% of the overall assessment" },
+        { key: "university", title: "University Resource Utilization", note: "34% of the overall assessment" }
+      ];
+
+      metricGroups.forEach(group => {
+        const section = document.createElement("section");
+        section.className = "quality-category-section";
+        const heading = document.createElement("div");
+        heading.className = "quality-category-heading";
+        const title = document.createElement("h4");
+        title.textContent = group.title;
+        const category = categories[group.key] || {};
+        const note = document.createElement("span");
+        note.textContent = `${weights[group.key] ?? "—"}% stakeholder weight · ${category.status || "unknown"}`;
+        heading.append(title, note);
+
+        const list = document.createElement("div");
+        list.className = "quality-metrics";
+        const groupComponents = components.filter(item => item.category === group.key);
+        groupComponents.forEach(component => {
+          const row = document.createElement("article");
+          row.className = "quality-metric";
+
           const title = document.createElement("strong");
-          title.textContent = finding.title;
-          const severity = document.createElement("div");
-          severity.className = "quality-weight";
-          severity.textContent = finding.severity;
+          title.textContent = component.label || component.key || "Metric";
+
           const value = document.createElement("div");
           value.className = "quality-value";
-          value.textContent = `${finding.score}%`;
+          value.textContent = component.score == null
+            ? "—"
+            : `${Number(component.score).toFixed(1)}%`;
+
+          const weight = document.createElement("div");
+          weight.className = "quality-weight";
+          weight.textContent = `${component.weight ?? "—"}% of category`;
+
+          const explanation = document.createElement("div");
+          explanation.className = "quality-explanation";
+          explanation.textContent = component.explanation || "No metric explanation was provided.";
+
+          const statusLine = document.createElement("div");
+          statusLine.append(makeStatus(component.status));
+          statusLine.style.gridColumn = "1 / -1";
+
+          row.append(title, value, weight, statusLine, explanation);
+          list.append(row);
+        });
+
+        section.append(heading, list);
+        host.append(section);
+      });
+
+      const findingsTitle = document.createElement("h3");
+      findingsTitle.className = "quality-section-title";
+      findingsTitle.textContent = "Quality findings";
+      host.append(findingsTitle);
+
+      const findings = document.createElement("div");
+      findings.className = "quality-findings";
+      const diagnosticItems = quality.diagnostics?.findings || [];
+      if (!diagnosticItems.length) {
+        const empty = document.createElement("div");
+        empty.className = "quality-callout";
+        const title = document.createElement("strong");
+        title.textContent = "No actionable low-score findings";
+        const paragraph = document.createElement("p");
+        paragraph.textContent = "No assessed metric is currently below the diagnostic threshold. Not-applicable or incomplete metrics are reported separately and are not treated as low scores.";
+        empty.append(title, paragraph);
+        findings.append(empty);
+      } else {
+        diagnosticItems.forEach(finding => {
+          const item = document.createElement("article");
+          item.className = "quality-finding";
+          const title = document.createElement("strong");
+          title.textContent = finding.title || "Quality finding";
+          const score = document.createElement("div");
+          score.className = "quality-value";
+          score.textContent = finding.score == null ? "—" : `${Number(finding.score).toFixed(1)}%`;
+          const severity = document.createElement("div");
+          severity.className = "quality-severity";
+          severity.textContent = finding.severity || "info";
           const recommendation = document.createElement("div");
           recommendation.className = "quality-explanation";
-          recommendation.textContent = finding.recommendation;
-          item.append(title, value, severity, recommendation);
+          recommendation.textContent = finding.recommendation || "";
+          item.append(title, score, severity, recommendation);
           findings.append(item);
         });
       }
-      const assumptions = document.createElement("ul");
-      assumptions.className = "quality-assumptions";
-      (quality.assumptions || []).forEach((item) => {
-        const li = document.createElement("li");
-        li.textContent = item;
-        assumptions.append(li);
-      });
-      (quality.diagnostics?.limitations || []).forEach((item) => {
-        const li = document.createElement("li");
-        li.textContent = item;
-        assumptions.append(li);
-      });
-      host.className = "";
-      host.replaceChildren(heading, metrics, diagnosticHeading, findings, assumptions);
+      host.append(findings);
+
+      const assumptions = document.createElement("details");
+      assumptions.className = "quality-method";
+      const summary = document.createElement("summary");
+      summary.textContent = "Scoring methodology, assumptions and limitations";
+      const list = document.createElement("ul");
+      list.className = "quality-assumptions";
+      const notes = [
+        "Overall score = 33% Student Experience + 33% Instructor Experience + 34% University Resource Utilization.",
+        "Metrics are equally weighted inside their stakeholder category. Not-applicable metrics are excluded and the remaining metrics in that category are reweighted.",
+        "The overall score is withheld if any stakeholder category is incomplete or has no applicable metric.",
+        "Hard constraints are pass/fail requirements and are not traded against quality scores. A high quality score does not prove feasibility or global optimality."
+      ];
+      [...notes, ...(quality.assumptions || []), ...(quality.diagnostics?.limitations || [])]
+        .filter((item, index, all) => item && all.indexOf(item) === index)
+        .forEach(item => {
+          const li = document.createElement("li");
+          li.textContent = item;
+          list.append(li);
+        });
+      assumptions.append(summary, list);
+      host.append(assumptions);
     }
     function termGroupTargets() {
       const groups = (cachedData.student_groups || []).filter(
@@ -1066,7 +1221,7 @@
     async function toggleScheduleSessionLock(session) {
       const shouldLock = !session.is_locked;
       const message = shouldLock
-        ? "Lock this session to its current day and time? Future timetable generation will preserve this placement."
+        ? "Lock this session to its current room, day, and time? Future timetable generation will preserve the full placement."
         : "Unlock this session? Future timetable generation may move it.";
       if (!window.confirm(message)) return;
       try {
@@ -1079,7 +1234,7 @@
         if (index >= 0) latestSchedule.sessions[index] = updated;
         setStatus(
           document.getElementById("generateStatus"),
-          shouldLock ? "Session time locked. Regeneration will preserve it." : "Session time unlocked.",
+          shouldLock ? "Session placement locked. Regeneration will preserve its room and time." : "Session placement unlocked.",
           "success"
         );
         renderScheduleView();
@@ -1231,11 +1386,12 @@
             swapButton.textContent = scheduleSwapSelection.includes(session.session_id)
               ? "Selected"
               : "Select to swap";
-            swapButton.disabled =
+            swapButton.disabled = Boolean(session.is_locked) || (
               scheduleSwapSelection.length === 2 &&
-              !scheduleSwapSelection.includes(session.session_id);
+              !scheduleSwapSelection.includes(session.session_id)
+            );
             swapButton.title = session.is_locked
-              ? "A locked session can be included in a room-only swap, but not a time swap"
+              ? "Unlock this placement before swapping it"
               : "Select session to swap";
             swapButton.addEventListener("click", () => {
               if (!scheduleSwapSelection.includes(session.session_id)) {
@@ -1251,7 +1407,7 @@
             const lockButton = document.createElement("button");
             lockButton.className = "secondary";
             lockButton.type = "button";
-            lockButton.textContent = session.is_locked ? "Unlock time" : "Lock time";
+            lockButton.textContent = session.is_locked ? "Unlock placement" : "Lock placement";
             lockButton.addEventListener("click", () => toggleScheduleSessionLock(session));
             actions.append(editButton, deleteButton, swapButton, lockButton);
             card.append(courseName, activity, instructor, room, groupNames);
@@ -1555,6 +1711,8 @@
       }
       button.disabled = true;
       button.textContent = "Solving…";
+      document.getElementById("generationProgress").hidden = false;
+      setStatus(status, "The solver is generating your timetable. This may take a little while…", "");
       try {
         const optimizer = document.getElementById("optimizerSelect")?.value || "cp_sat";
         const result = await api("/api/generate", {
@@ -1565,7 +1723,11 @@
         const optLabel = result.optimizer_name ? ` using ${result.optimizer_name}` : "";
         setStatus(status, `${result.scheduled_sessions} sessions scheduled${optLabel} and saved.`, "success");
       } catch (error) { setStatus(status, error.message, "error"); }
-      finally { button.disabled = false; button.textContent = "Generate all terms"; }
+      finally {
+        document.getElementById("generationProgress").hidden = true;
+        button.disabled = false;
+        button.textContent = "Generate all terms";
+      }
     });
     renderFields();
     Promise.all([refreshData(), api("/api/schedule"), loadOptimizers()]).then(([, savedSchedule]) => {

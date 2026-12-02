@@ -5,50 +5,43 @@ from datetime import time
 from statistics import mean, pstdev
 from typing import Any
 
-from timetable_scheduler import MAX_ATTENDANCE_DAYS
-
 try:
     from services.timetable_diagnostics import build_quality_diagnostics
 except ImportError:  # supports direct unit tests of the uploaded flat files
     from timetable_diagnostics import build_quality_diagnostics
 
 
-# Weights are percentage points of the complete assessment. Within each
-# stakeholder category, unavailable (N/A) metrics are reweighted proportionally.
-QUALITY_WEIGHTS = {
-    "student_daily_workload_balance": 12,
-    "attendance_efficiency": 11,
-    "course_distribution": 10,
-    "instructor_daily_workload_balance": 18,
-    "instructor_schedule_compactness": 15,
-    "room_capacity_efficiency": 17,
-    "room_time_utilization": 17,
+# Stakeholder weights are percentages of the final assessment.
+STAKEHOLDER_WEIGHTS = {
+    "students": 33,
+    "instructors": 33,
+    "university": 34,
 }
-STAKEHOLDER_WEIGHTS = {"students": 33, "instructors": 33, "university": 34}
+
+# Metrics are equally weighted inside their stakeholder category.
 STAKEHOLDER_METRICS = {
-    "students": (
-        "student_daily_workload_balance",
-        "attendance_efficiency",
-        "course_distribution",
-    ),
+    "students": ("course_distribution",),
     "instructors": (
         "instructor_daily_workload_balance",
         "instructor_schedule_compactness",
+        "instructor_teaching_day_distribution",
     ),
-    "university": ("room_capacity_efficiency", "room_time_utilization"),
+    "university": (
+        "room_capacity_fit",
+        "room_time_utilization",
+    ),
 }
-MIN_COURSE_GAP_MINUTES = 24 * 60
-WEEK_MINUTES = 7 * 24 * 60
 
 METRIC_LABELS = {
-    "student_daily_workload_balance": "Student daily workload balance",
-    "attendance_efficiency": "Attendance efficiency",
-    "course_distribution": "Course distribution",
-    "instructor_daily_workload_balance": "Instructor daily teaching workload balance",
-    "instructor_schedule_compactness": "Instructor schedule compactness",
-    "room_capacity_efficiency": "Room capacity efficiency",
-    "room_time_utilization": "Room time utilization",
+    "course_distribution": "Course Distribution",
+    "instructor_daily_workload_balance": "Daily Teaching Workload Balance",
+    "instructor_schedule_compactness": "Instructor Schedule Compactness",
+    "instructor_teaching_day_distribution": "Teaching-Day Distribution",
+    "room_capacity_fit": "Room Capacity Fit",
+    "room_time_utilization": "Room Time Utilization",
 }
+
+WEEK_MINUTES = 7 * 24 * 60
 
 
 def _minutes(value: time | str | None) -> int | None:
@@ -59,39 +52,84 @@ def _minutes(value: time | str | None) -> int | None:
     return value.hour * 60 + value.minute
 
 
+def _bounded_score(score: float) -> float:
+    return max(0.0, min(100.0, score))
+
+
+def _metric(score: float | None, status: str, explanation: str) -> dict[str, Any]:
+    return {
+        "score": round(_bounded_score(score), 1) if score is not None else None,
+        "status": status,
+        "explanation": explanation,
+    }
+
+
 def _balance_score(daily_minutes: list[int]) -> float:
-    """Convert the coefficient of variation of active-day workload to 0..100."""
+    """Score workload equality across active days using 100 / (1 + CV)."""
     values = [value for value in daily_minutes if value > 0]
     if len(values) <= 1:
         return 100.0
     average = mean(values)
     if average <= 0:
         return 100.0
-    cv = pstdev(values) / average
-    return 100.0 / (1.0 + cv)
+    coefficient_of_variation = pstdev(values) / average
+    return 100.0 / (1.0 + coefficient_of_variation)
 
 
-def _metric(score: float | None, status: str, explanation: str) -> dict[str, Any]:
-    return {
-        "score": round(max(0.0, min(100.0, score)), 1) if score is not None else None,
-        "status": status,
-        "explanation": explanation,
-    }
+def _course_distribution_score(occurrences: list[tuple[int, int]]) -> float:
+    """Score regularity of cyclic weekly gaps between course meetings.
+
+    Each occurrence is (absolute_week_start_minute, absolute_week_end_minute).
+    A lower coefficient of variation between the gaps means more even spacing.
+    """
+    ordered = sorted(occurrences)
+    if not ordered:
+        raise ValueError("At least one occurrence is required")
+
+    # A timetable represents a repeating teaching week. With one occurrence,
+    # the cyclic gap is the time from that meeting to the same meeting next week.
+    # This gives a CV of zero (and a score of 100) for a regular weekly recurrence.
+    gaps: list[int] = []
+    for index, (_, current_end) in enumerate(ordered):
+        if index + 1 < len(ordered):
+            next_start = ordered[index + 1][0]
+        else:
+            next_start = ordered[0][0] + WEEK_MINUTES
+        gap = next_start - current_end
+        if gap < 0:
+            # Overlapping occurrences are invalid schedule data, not a spacing score.
+            raise ValueError("Repeated course sessions overlap")
+        gaps.append(gap)
+
+    average_gap = mean(gaps)
+    if average_gap <= 0:
+        return 0.0
+    coefficient_of_variation = pstdev(gaps) / average_gap
+    return 100.0 / (1.0 + coefficient_of_variation)
 
 
-def _aggregate_weighted(
+def _aggregate_categories(
     metric_results: dict[str, dict[str, Any]],
 ) -> tuple[float | None, dict[str, Any]]:
-    """Aggregate category metrics; N/A weights redistribute within category."""
+    """Aggregate equally weighted metrics within each category.
+
+    N/A metrics are excluded and the remaining metrics are reweighted inside
+    their own category. An incomplete metric makes its category incomplete.
+    A category that has no applicable metrics prevents an overall score.
+    """
     categories: dict[str, Any] = {}
-    category_scores: list[tuple[float, int]] = []
+    weighted_category_scores: list[tuple[float, int]] = []
+
     for category, metric_keys in STAKEHOLDER_METRICS.items():
         applicable = [
-            key for key in metric_keys if metric_results[key]["status"] == "complete"
+            key for key in metric_keys
+            if metric_results[key]["status"] == "complete"
         ]
         incomplete = [
-            key for key in metric_keys if metric_results[key]["status"] == "incomplete"
+            key for key in metric_keys
+            if metric_results[key]["status"] == "incomplete"
         ]
+
         if incomplete:
             categories[category] = {
                 "score": None,
@@ -99,6 +137,7 @@ def _aggregate_weighted(
                 "metrics": list(metric_keys),
             }
             continue
+
         if not applicable:
             categories[category] = {
                 "score": None,
@@ -106,24 +145,29 @@ def _aggregate_weighted(
                 "metrics": list(metric_keys),
             }
             continue
-        weight_sum = sum(QUALITY_WEIGHTS[key] for key in applicable)
-        category_score = sum(
-            float(metric_results[key]["score"]) * QUALITY_WEIGHTS[key]
-            for key in applicable
-        ) / weight_sum
+
+        category_score = mean(
+            float(metric_results[key]["score"]) for key in applicable
+        )
         categories[category] = {
             "score": round(category_score, 1),
             "status": "complete",
             "metrics": list(metric_keys),
             "reweighted": len(applicable) != len(metric_keys),
         }
-        category_scores.append((category_score, STAKEHOLDER_WEIGHTS[category]))
+        weighted_category_scores.append(
+            (category_score, STAKEHOLDER_WEIGHTS[category])
+        )
 
-    # A missing stakeholder category makes the total incomplete. N/A is not
-    # silently redistributed to another stakeholder category.
-    if any(categories[name]["status"] != "complete" for name in STAKEHOLDER_WEIGHTS):
+    if any(
+        categories[category]["status"] != "complete"
+        for category in STAKEHOLDER_WEIGHTS
+    ):
         return None, categories
-    overall = sum(score * weight for score, weight in category_scores) / 100
+
+    overall = sum(
+        score * weight for score, weight in weighted_category_scores
+    ) / sum(STAKEHOLDER_WEIGHTS.values())
     return overall, categories
 
 
@@ -131,23 +175,28 @@ def calculate_timetable_quality(
     connection: Any,
     sessions: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Calculate the seven-metric quality assessment for a saved timetable.
+    """Calculate the six-metric quality assessment for a saved timetable.
 
-    The assessment is descriptive only. It does not change assignments or
-    validate/relax the scheduler's hard constraints.
+    Student course distribution is measured per course-specific student group.
+    The current schema does not identify the same students across different
+    courses, so this function does not claim to measure a student's full-week
+    workload or attendance pattern.
+
+    This assessment is descriptive. Hard-constraint validation remains a
+    separate pass/fail responsibility of the scheduler.
     """
     if not sessions:
         return None
 
-    session_ids = [int(session["session_id"]) for session in sessions]
+    session_ids = sorted({int(session["session_id"]) for session in sessions})
     rows = connection.execute(
         """
-        SELECT ts.id, ts.room_id, room.capacity, ts.is_online,
-               ts.instructor_id, instructor.friday_available,
+        SELECT ts.id, ts.academic_term_id, ts.room_id, room.capacity,
+               ts.is_online, ts.instructor_id, instructor.friday_available,
                ts.activity_type, offering.course_id,
                slot.id, slot.day_of_week, slot.start_time, slot.end_time,
                student_group.id, student_group.student_count,
-               student_group.academic_term_id, student_group.group_number
+               student_group.academic_term_id, student_group.course_id
         FROM timetable_sessions ts
         JOIN course_offerings offering ON offering.id = ts.offering_id
         LEFT JOIN rooms room ON room.id = ts.room_id
@@ -164,277 +213,384 @@ def calculate_timetable_quality(
         (session_ids,),
     ).fetchall()
 
-    # A session is represented once for room/instructor metrics, while its
-    # student-group associations are retained separately for cohort metrics.
     session_info: dict[int, dict[str, Any]] = {}
-    cohorts: dict[tuple[int, int], dict[str, Any]] = defaultdict(
-        lambda: {"daily": defaultdict(int), "days": set(), "size": 0, "courses": defaultdict(list)}
-    )
-    instructors: dict[int, dict[str, Any]] = defaultdict(
-        lambda: {"daily": defaultdict(int), "by_day": defaultdict(list)}
-    )
-    invalid_schedule_data = False
+    group_sizes: dict[int, int] = {}
+    invalid_core_data = False
+    invalid_group_data = False
+    missing_instructor_data = False
 
     for row in rows:
         (
-            session_id, room_id, room_capacity, is_online, instructor_id,
-            friday_available, activity_type, course_id, slot_id, day,
-            start_time, end_time, group_id, student_count, term_id, group_number,
+            session_id, term_id, room_id, room_capacity, is_online,
+            instructor_id, friday_available, activity_type, course_id,
+            slot_id, day, start_time, end_time, group_id, student_count,
+            group_term_id, group_course_id,
         ) = row
+
         session_id = int(session_id)
         start = _minutes(start_time)
         end = _minutes(end_time)
-        if day is None or start is None or end is None or end <= start:
-            invalid_schedule_data = True
+        if (
+            slot_id is None or day is None or start is None or end is None
+            or end <= start
+        ):
+            invalid_core_data = True
             continue
-        day = int(day)
-        duration = end - start
-        # The scheduler reserves the following period for offline lectures
-        # taught by Friday-available instructors on Friday/Saturday.
+
+        activity = str(activity_type).casefold()
+        online = bool(is_online)
         is_double_period = (
-            str(activity_type).casefold() == "lecture"
-            and not bool(is_online)
+            activity == "lecture"
+            and not online
             and bool(friday_available)
-            and day in (5, 6)
+            and int(day) in (5, 6)
         )
+
         info = session_info.setdefault(
             session_id,
             {
-                "room_id": room_id,
-                "slot_id": int(slot_id),
+                "term_id": int(term_id),
+                "room_id": int(room_id) if room_id is not None else None,
                 "capacity": int(room_capacity) if room_capacity is not None else None,
-                "online": bool(is_online),
+                "online": online,
                 "instructor_id": int(instructor_id) if instructor_id is not None else None,
-                "day": day,
+                "day": int(day),
+                "slot_id": int(slot_id),
                 "start": start,
                 "end": end,
-                "duration": duration,
+                "duration": end - start,
                 "course_id": int(course_id),
-                "activity_type": str(activity_type).casefold(),
+                "activity_type": activity,
                 "double_period": is_double_period,
+                "groups": set(),
                 "student_count": 0,
-                "cohorts": set(),
             },
         )
-        if group_id is not None and term_id is not None and group_number is not None:
-            cohort_key = (int(term_id), int(group_number))
-            if cohort_key not in info["cohorts"]:
-                info["cohorts"].add(cohort_key)
-                count = int(student_count or 0)
-                info["student_count"] += count
-                cohort = cohorts[cohort_key]
-                cohort["size"] = max(cohort["size"], count)
-                cohort["daily"][day] += duration
-                cohort["days"].add(day)
-                # Course distribution is evaluated separately for each
-                # cohort/course/activity recurrence stream.
-                stream_key = (int(course_id), str(activity_type).casefold(), bool(is_double_period))
-                cohort["courses"][stream_key].append((day * 1440 + start, duration))
 
-    # If the SQL join returned fewer distinct sessions than requested, or a
-    # scheduled session has no student-cohort association, the evaluator
-    # cannot claim a complete assessment.
-    if len(session_info) != len(set(session_ids)) or any(
-        not info["cohorts"] for info in session_info.values()
-    ):
-        invalid_schedule_data = True
+        if instructor_id is None:
+            missing_instructor_data = True
+        if group_id is None:
+            invalid_group_data = True
+            continue
+        if (
+            group_term_id is None
+            or group_course_id is None
+            or int(group_term_id) != int(term_id)
+            or int(group_course_id) != int(course_id)
+        ):
+            invalid_group_data = True
+            continue
 
-    # Resolve the second period's end time for double-period sessions.
+        group_id = int(group_id)
+        size = int(student_count or 0)
+        if size <= 0:
+            invalid_group_data = True
+            continue
+        if group_id not in info["groups"]:
+            info["groups"].add(group_id)
+            info["student_count"] += size
+            group_sizes[group_id] = size
+
+    if len(session_info) != len(session_ids) or not rows:
+        invalid_core_data = True
+
+    # Resolve the next defined slot for offline double-period lectures.
     slot_rows = connection.execute(
         """
         SELECT id, day_of_week, start_time, end_time
         FROM time_slots
-        ORDER BY day_of_week, start_time
+        ORDER BY day_of_week, start_time, end_time
         """
     ).fetchall()
     slots_by_day: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
     for slot_id, day, slot_start, slot_end in slot_rows:
         start = _minutes(slot_start)
         end = _minutes(slot_end)
-        if start is not None and end is not None:
-            slots_by_day[int(day)].append((int(slot_id), start, end))
+        if start is None or end is None or end <= start:
+            invalid_core_data = True
+            continue
+        slots_by_day[int(day)].append((int(slot_id), start, end))
+
     next_slot: dict[int, tuple[int, int]] = {}
     for day_slots in slots_by_day.values():
-        for index, (slot_id, _, _) in enumerate(day_slots[:-1]):
-            next_slot[slot_id] = (day_slots[index + 1][1], day_slots[index + 1][2])
+        for current, following in zip(day_slots, day_slots[1:]):
+            next_slot[current[0]] = (following[1], following[2])
 
     for session in session_info.values():
-        if session["double_period"]:
-            slot_id = session["slot_id"]
-            # Resolve using the saved session's slot ID; if the following
-            # period is missing, treat the source data as incomplete. The
-            # teaching/occupied duration is the sum of both slot durations,
-            # while the end marker is retained for spacing and compactness.
-            if slot_id in next_slot:
-                second_start, second_end = next_slot[slot_id]
-                session["end"] = second_end
-                session["duration"] += second_end - second_start
-            else:
-                invalid_schedule_data = True
+        if not session["double_period"]:
+            continue
+        following = next_slot.get(session["slot_id"]) if "slot_id" in session else None
+        if following is None:
+            invalid_core_data = True
+            continue
+        second_start, second_end = following
+        session["end"] = second_end
+        # Teaching duration is the sum of the two periods. The end marker
+        # includes any gap between periods for compactness calculations.
+        session["duration"] += second_end - second_start
 
-    # Rebuild duration-sensitive cohort/instructor totals using final session
-    # durations, including the second period of double-period lectures.
-    for cohort in cohorts.values():
-        cohort["daily"] = defaultdict(int)
-        cohort["courses"] = defaultdict(list)
+    instructors: dict[int, dict[str, Any]] = defaultdict(
+        lambda: {"daily": defaultdict(int), "by_day": defaultdict(list), "days": set()}
+    )
+    group_course_occurrences: dict[
+        tuple[int, int, str], list[tuple[int, int]]
+    ] = defaultdict(list)
+    physical_sessions: list[dict[str, Any]] = []
+
     for session in session_info.values():
         day = session["day"]
+        start = session["start"]
+        end = session["end"]
         duration = session["duration"]
-        if session["instructor_id"] is not None:
-            instructor = instructors[session["instructor_id"]]
+        instructor_id = session["instructor_id"]
+
+        if instructor_id is not None:
+            instructor = instructors[instructor_id]
             instructor["daily"][day] += duration
-            instructor["by_day"][day].append((session["start"], session["end"], duration))
-        for cohort_key in session["cohorts"]:
-            cohort = cohorts[cohort_key]
-            cohort["daily"][day] += duration
-            stream_key = (session["course_id"], session["activity_type"], session["double_period"])
-            cohort["courses"][stream_key].append(
-                (day * 1440 + session["start"], day * 1440 + session["end"])
+            instructor["by_day"][day].append((start, end, duration))
+            instructor["days"].add(day)
+
+        absolute_start = day * 1440 + start
+        absolute_end = day * 1440 + end
+        for group_id in session["groups"]:
+            stream_key = (group_id, session["course_id"], session["activity_type"])
+            group_course_occurrences[stream_key].append(
+                (absolute_start, absolute_end)
             )
 
-    # 1) Student daily workload balance, weighted by logical cohort size.
-    if cohorts:
-        cohort_scores = [
-            (_balance_score(list(data["daily"].values())), max(1, data["size"]))
-            for data in cohorts.values()
-        ]
-        score = sum(value * weight for value, weight in cohort_scores) / sum(
-            weight for _, weight in cohort_scores
+        if not session["online"]:
+            physical_sessions.append(session)
+
+    # 1. Student Experience: course distribution.
+    if invalid_group_data:
+        course_distribution = _metric(
+            None,
+            "incomplete",
+            "At least one scheduled session is missing a valid student-group association.",
         )
-        student_balance = _metric(score, "complete", "Compares total scheduled minutes across each cohort's active days; cohorts are weighted by their largest recorded group size.")
-    else:
-        student_balance = _metric(None, "incomplete", "Student-cohort associations are missing from the saved timetable.")
-
-    # 2) Attendance efficiency: one day is ideal; MAX_ATTENDANCE_DAYS is zero.
-    if cohorts:
-        attendance_scores = []
-        for data in cohorts.values():
-            days = len(data["days"])
-            if MAX_ATTENDANCE_DAYS <= 1:
-                value = 100.0 if days <= 1 else 0.0
-            else:
-                value = 100.0 * (MAX_ATTENDANCE_DAYS - days) / (MAX_ATTENDANCE_DAYS - 1)
-            attendance_scores.append((max(0.0, min(100.0, value)), max(1, data["size"])))
-        score = sum(value * weight for value, weight in attendance_scores) / sum(
-            weight for _, weight in attendance_scores
+    elif invalid_core_data:
+        course_distribution = _metric(
+            None,
+            "incomplete",
+            "Invalid or incomplete session/time-slot data prevents reliable course-spacing calculations.",
         )
-        attendance = _metric(score, "complete", f"Scores each cohort from 100 at one attendance day to 0 at {MAX_ATTENDANCE_DAYS} days.")
     else:
-        attendance = _metric(None, "incomplete", "Student-cohort attendance data is missing from the saved timetable.")
+        stream_scores: list[tuple[float, int]] = []
+        overlapping_stream = False
+        for (group_id, _course_id, _activity), occurrences in group_course_occurrences.items():
+            try:
+                score = _course_distribution_score(occurrences)
+            except ValueError:
+                overlapping_stream = True
+                break
+            stream_scores.append((score, group_sizes[group_id]))
 
-    # 3) Course distribution: cyclic weekly gaps between repeated occurrences.
-    stream_scores: list[tuple[float, int]] = []
-    for data in cohorts.values():
-        for occurrences in data["courses"].values():
-            if len(occurrences) < 2:
-                continue
-            ordered = sorted(occurrences)
-            gaps = []
-            for index, (_, end) in enumerate(ordered):
-                next_start = ordered[(index + 1) % len(ordered)][0]
-                gap = (next_start - end) % WEEK_MINUTES
-                gaps.append(min(gap, MIN_COURSE_GAP_MINUTES))
-            stream_scores.append((100.0 * sum(gaps) / (len(gaps) * MIN_COURSE_GAP_MINUTES), max(1, data["size"])))
-    if stream_scores:
-        score = sum(value * weight for value, weight in stream_scores) / sum(
-            weight for _, weight in stream_scores
-        )
-        course_distribution = _metric(score, "complete", "Measures spacing between repeated sessions of the same course, cohort and activity. Gaps are capped at 24 hours; single-occurrence courses are excluded.")
-    else:
-        course_distribution = _metric(None, "not_applicable", "No course/activity stream had repeated weekly sessions to compare.")
-
-    # 4/5) Instructor daily workload and compactness.
-    if instructors:
-        workload_scores = [_balance_score(list(data["daily"].values())) for data in instructors.values()]
-        instructor_balance = _metric(mean(workload_scores), "complete", "Compares each instructor's total teaching minutes across active days, then averages across instructors.")
-        instructor_compactness_scores = []
-        for data in instructors.values():
-            day_scores = []
-            for sessions_for_day in data["by_day"].values():
-                total_teaching = sum(item[2] for item in sessions_for_day)
-                span = max(item[1] for item in sessions_for_day) - min(item[0] for item in sessions_for_day)
-                day_scores.append(100.0 if span <= 0 else 100.0 * total_teaching / span)
-            if day_scores:
-                instructor_compactness_scores.append(mean(day_scores))
-        instructor_compactness = _metric(mean(instructor_compactness_scores), "complete", "Measures teaching minutes divided by the first-to-last-session span for each instructor-day; free days are not penalized.")
-    else:
-        instructor_balance = _metric(None, "not_applicable", "No assigned instructors were available.")
-        instructor_compactness = _metric(None, "not_applicable", "No assigned instructors were available.")
-
-    # 6) Room capacity efficiency, weighted by seat-hours.
-    physical_sessions = [item for item in session_info.values() if not item["online"]]
-    if physical_sessions:
-        if any(item["room_id"] is None or item["capacity"] is None or item["capacity"] <= 0 for item in physical_sessions):
-            room_capacity = _metric(None, "incomplete", "At least one in-person session is missing a valid assigned room or room capacity.")
+        if overlapping_stream:
+            course_distribution = _metric(
+                None,
+                "incomplete",
+                "Repeated sessions for at least one course group overlap; resolve the hard-constraint violation before assessing quality.",
+            )
+        elif stream_scores:
+            total_weight = sum(weight for _, weight in stream_scores)
+            score = sum(value * weight for value, weight in stream_scores) / total_weight
+            course_distribution = _metric(
+                score,
+                "complete",
+                "Measures the regularity of cyclic weekly gaps between meetings of the same course and activity for each course-specific student group. A single weekly meeting is treated as a recurring weekly occurrence and receives a regularity score of 100. Groups are weighted by student count.",
+            )
         else:
-            occupied_seat_minutes = sum(item["student_count"] * item["duration"] for item in physical_sessions)
-            available_seat_minutes = sum(item["capacity"] * item["duration"] for item in physical_sessions)
-            room_capacity = _metric(100.0 * occupied_seat_minutes / available_seat_minutes if available_seat_minutes else 0.0, "complete", "Compares occupied student seat-minutes with available room seat-minutes across in-person sessions.")
-    else:
-        room_capacity = _metric(None, "not_applicable", "No in-person sessions were scheduled.")
+            course_distribution = _metric(
+                None,
+                "not_applicable",
+                "No course/activity group has at least two scheduled meetings per week, so spacing regularity cannot be compared.",
+            )
 
-    # 7) Global room-time utilization. Assumption: every room is available in
-    # every defined time slot; session duration includes any reserved second slot.
-    room_count = connection.execute("SELECT COUNT(*) FROM rooms").fetchone()[0]
+    # 2-4. Instructor Experience.
+    if invalid_core_data or missing_instructor_data or not instructors:
+        reason = (
+            "Invalid session/time-slot data prevents instructor metrics."
+            if invalid_core_data
+            else "At least one scheduled session has no assigned instructor, so instructor metrics would be incomplete."
+        )
+        instructor_balance = _metric(None, "incomplete", reason)
+        instructor_compactness = _metric(None, "incomplete", reason)
+        instructor_days = _metric(None, "incomplete", reason)
+    else:
+        instructor_balance = _metric(
+            mean(_balance_score(list(data["daily"].values())) for data in instructors.values()),
+            "complete",
+            "Calculates 100 / (1 + CV) from each instructor's daily teaching minutes across active teaching days, then averages across instructors.",
+        )
+
+        compactness_by_instructor: list[float] = []
+        for data in instructors.values():
+            daily_scores: list[float] = []
+            for daily_sessions in data["by_day"].values():
+                teaching_minutes = sum(item[2] for item in daily_sessions)
+                schedule_span = max(item[1] for item in daily_sessions) - min(
+                    item[0] for item in daily_sessions
+                )
+                daily_scores.append(
+                    100.0 if schedule_span <= 0
+                    else _bounded_score(100.0 * teaching_minutes / schedule_span)
+                )
+            if daily_scores:
+                compactness_by_instructor.append(mean(daily_scores))
+        instructor_compactness = _metric(
+            mean(compactness_by_instructor),
+            "complete",
+            "Calculates teaching minutes divided by the first-session-to-last-session span for each instructor-day, averages days per instructor, then averages instructors. Free days are not penalized.",
+        )
+
+        defined_days = len(slots_by_day)
+        if defined_days == 0:
+            instructor_days = _metric(
+                None,
+                "incomplete",
+                "No valid defined teaching days are available in the time-slot data.",
+            )
+        else:
+            day_scores = []
+            for data in instructors.values():
+                active_days = len(data["days"])
+                if defined_days <= 1:
+                    score = 100.0
+                else:
+                    score = 100.0 * (defined_days - active_days) / (defined_days - 1)
+                day_scores.append(_bounded_score(score))
+            instructor_days = _metric(
+                mean(day_scores),
+                "complete",
+                f"Scores each instructor based on active teaching days: 100 for one day and 0 for all {defined_days} defined timetable days; then averages across instructors.",
+            )
+
+    # 5. University: room capacity fit.
+    if not physical_sessions:
+        room_capacity = _metric(
+            None,
+            "not_applicable",
+            "No in-person sessions were scheduled, so room capacity fit does not apply.",
+        )
+    elif invalid_group_data or invalid_core_data:
+        room_capacity = _metric(
+            None,
+            "incomplete",
+            "Missing student-group or session data prevents a reliable room occupancy calculation.",
+        )
+    elif any(
+        item["room_id"] is None or item["capacity"] is None or item["capacity"] <= 0
+        for item in physical_sessions
+    ):
+        room_capacity = _metric(
+            None,
+            "incomplete",
+            "At least one in-person session is missing a valid assigned room or room capacity.",
+        )
+    elif any(item["student_count"] > item["capacity"] for item in physical_sessions):
+        room_capacity = _metric(
+            None,
+            "incomplete",
+            "At least one in-person session exceeds its assigned room capacity; this is a hard-constraint violation, not a quality-score trade-off.",
+        )
+    else:
+        occupied_seat_minutes = sum(
+            item["student_count"] * item["duration"] for item in physical_sessions
+        )
+        available_seat_minutes = sum(
+            item["capacity"] * item["duration"] for item in physical_sessions
+        )
+        room_capacity = _metric(
+            100.0 * occupied_seat_minutes / available_seat_minutes
+            if available_seat_minutes else 0.0,
+            "complete",
+            "Compares occupied student seat-minutes with assigned room seat-minutes across in-person sessions. Higher values indicate less unused seating capacity; room-capacity violations must be rejected separately as hard-constraint failures.",
+        )
+
+    # 6. University: room-time utilization. This is a proxy because the schema
+    # has no per-room availability calendar; all rooms are assumed available
+    # during every defined time slot.
+    room_count_row = connection.execute("SELECT COUNT(*) FROM rooms").fetchone()
+    room_count = int(room_count_row[0] or 0)
     available_minutes_per_room = sum(
-        (end - start) for slots in slots_by_day.values() for _, start, end in slots
+        end - start
+        for day_slots in slots_by_day.values()
+        for _, start, end in day_slots
     )
-    if int(room_count or 0) > 0 and available_minutes_per_room > 0:
+    if room_count <= 0 or available_minutes_per_room <= 0:
+        room_time = _metric(
+            None,
+            "not_applicable",
+            "Room-time utilization requires at least one room and valid defined time slots.",
+        )
+    else:
         occupied_room_minutes = sum(item["duration"] for item in physical_sessions)
         room_time = _metric(
-            100.0 * occupied_room_minutes / (int(room_count) * available_minutes_per_room),
+            100.0 * occupied_room_minutes / (room_count * available_minutes_per_room),
             "complete",
-            "Global occupied room-minutes divided by all rooms multiplied by all defined slot-minutes; assumes every room is available in every defined slot.",
+            "Divides occupied physical room-minutes by room count multiplied by all defined slot-minutes. This is an availability proxy: it assumes every room is available during every defined time slot.",
         )
-    else:
-        room_time = _metric(None, "not_applicable", "Room-time utilization needs at least one room and one defined time slot.")
 
     metric_results = {
-        "student_daily_workload_balance": student_balance,
-        "attendance_efficiency": attendance,
         "course_distribution": course_distribution,
         "instructor_daily_workload_balance": instructor_balance,
         "instructor_schedule_compactness": instructor_compactness,
-        "room_capacity_efficiency": room_capacity,
+        "instructor_teaching_day_distribution": instructor_days,
+        "room_capacity_fit": room_capacity,
         "room_time_utilization": room_time,
     }
-    overall, categories = _aggregate_weighted(metric_results)
-    components = [
-        {
-            "key": key,
-            "label": METRIC_LABELS[key],
-            "score": metric_results[key]["score"],
-            "status": metric_results[key]["status"],
-            "weight": QUALITY_WEIGHTS[key],
-            "explanation": metric_results[key]["explanation"],
-        }
-        for key in QUALITY_WEIGHTS
-    ]
-    if invalid_schedule_data:
-        overall = None
-        for category in categories.values():
-            category["status"] = "incomplete"
-            category["score"] = None
+
+    # Invalid core slot/session data makes every metric unreliable.
+    if invalid_core_data:
+        for key, result in metric_results.items():
+            metric_results[key] = _metric(
+                None,
+                "incomplete",
+                "Invalid or incomplete saved session/time-slot data prevents a reliable assessment.",
+            )
+
+    overall, categories = _aggregate_categories(metric_results)
+    metric_weights = {
+        key: round(100.0 / len(metric_keys), 1)
+        for metric_keys in STAKEHOLDER_METRICS.values()
+        for key in metric_keys
+    }
+    components = []
+    for category, metric_keys in STAKEHOLDER_METRICS.items():
+        for key in metric_keys:
+            result = metric_results[key]
+            components.append(
+                {
+                    "key": key,
+                    "category": category,
+                    "label": METRIC_LABELS[key],
+                    "score": result["score"],
+                    "status": result["status"],
+                    "weight": metric_weights[key],
+                    "explanation": result["explanation"],
+                }
+            )
 
     diagnostics = build_quality_diagnostics(components)
     return {
         "score_percent": round(overall, 1) if overall is not None else None,
-        "status": "incomplete" if overall is None else "complete",
+        "status": "complete" if overall is not None else "incomplete",
         "components": components,
         "stakeholder_categories": categories,
         "stakeholder_weights": STAKEHOLDER_WEIGHTS,
         "diagnostics": diagnostics,
-        "weights": QUALITY_WEIGHTS,
+        "weights": metric_weights,
         "assumptions": [
-            "All rooms are assumed available during every defined time slot.",
-            "Student cohorts are identified by (academic_term_id, group_number).",
-            "Only active days are used for workload-balance calculations.",
-            "Course distribution excludes course/activity streams with fewer than two weekly occurrences.",
+            "Student course distribution is measured per course-specific student group; the database does not identify individual students across different courses. The timetable is treated as a repeating weekly schedule, so a course/activity with one scheduled meeting is scored as one regular weekly recurrence.",
+            "Instructor workload balance uses active teaching days only; free days are not included in its balance calculation.",
+            "Teaching-day distribution uses the distinct days represented in the defined time-slot table.",
+            "Room-time utilization assumes every room is available during every defined time slot because individual room availability is not stored.",
+            "Offline lectures taught by Friday-available instructors on Friday or Saturday occupy the following defined time slot as well.",
+            "Hard-constraint validation is separate; a quality score is not a feasibility certificate or a guarantee of global optimality.",
         ],
         "description": (
-            "A descriptive assessment of the saved timetable across students, "
-            "instructors and university room resources. Hard constraints remain "
-            "separate pass/fail rules; this score is not an optimizer accuracy "
-            "or a guarantee of global optimality."
+            "A descriptive assessment across student course-group experience, "
+            "instructor experience, and university room-resource utilization. "
+            "It does not replace hard-constraint validation or prove global optimality."
         ),
     }

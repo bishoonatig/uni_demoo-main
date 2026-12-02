@@ -8,7 +8,6 @@ from fastapi import HTTPException
 from core.config import TIMETABLE_RULES_VERSION
 from core.database import connect
 from schemas.schedule import ScheduleSessionSwap, ScheduleSessionUpdate
-from services.offering_service import is_seconded_lecture
 from services.quality_score import calculate_timetable_quality
 from services.slot_service import schedule_slot_window
 
@@ -19,6 +18,120 @@ try:
     import psycopg
 except ImportError:
     psycopg = None  # type: ignore[assignment]
+
+
+def _validate_manual_assignment(
+    connection: psycopg.Connection,
+    *,
+    activity_type: str,
+    is_online: bool,
+    group_ids: list[int],
+    room_id: int | None,
+    time_slot_id: int,
+    friday_available: bool,
+) -> tuple[int, time, time]:
+    """Apply the same hard eligibility and room-fit rules as the CP-SAT solver.
+
+    Manual edits and swaps must not be able to create assignments that a fresh
+    timetable generation would reject.
+    """
+    normalized_activity = str(activity_type).casefold()
+    seconded_offline_lecture = (
+        normalized_activity == "lecture" and friday_available and not is_online
+    )
+
+    day, start_time, end_time = schedule_slot_window(
+        connection, time_slot_id, seconded_offline_lecture
+    )
+
+    # Keep the manual editor's day eligibility identical to the solver.
+    if seconded_offline_lecture:
+        if day not in (5, 6):
+            raise HTTPException(
+                status_code=422,
+                detail="Offline seconded lectures must be scheduled on Friday or Saturday.",
+            )
+        has_following_period = connection.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM time_slots
+                WHERE day_of_week = %s AND start_time > %s
+            )
+            """,
+            (day, start_time),
+        ).fetchone()[0]
+        if not has_following_period:
+            raise HTTPException(
+                status_code=422,
+                detail="An offline seconded lecture needs two consecutive periods.",
+            )
+    elif day == 5 and not friday_available:
+        raise HTTPException(
+            status_code=422,
+            detail="Friday is available only to instructors marked as Friday-available.",
+        )
+
+    if is_online:
+        if room_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="Online sessions cannot be assigned a physical room.",
+            )
+        return day, start_time, end_time
+
+    if room_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail="In-person sessions must be assigned a room.",
+        )
+
+    room = connection.execute(
+        "SELECT capacity, room_type FROM rooms WHERE id = %s",
+        (room_id,),
+    ).fetchone()
+    if room is None:
+        raise HTTPException(status_code=404, detail="Room not found.")
+
+    student_count = connection.execute(
+        """
+        SELECT COALESCE(SUM(student_count), 0)
+        FROM student_groups
+        WHERE id = ANY(%s)
+        """,
+        (group_ids,),
+    ).fetchone()[0]
+    if not group_ids or student_count <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail="This session has no valid student groups; regenerate the timetable after fixing its groups.",
+        )
+
+    if room[0] < student_count:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Room capacity is insufficient: this session needs {student_count} seats, "
+                f"but the selected room has {room[0]}."
+            ),
+        )
+
+    room_type = str(room[1]).casefold() if room[1] is not None else None
+    # AAST permits SECTION activities to use any physical room type.
+    room_type_is_compatible = (
+        room_type is None
+        or normalized_activity == "section"
+        or room_type == normalized_activity
+    )
+    if not room_type_is_compatible:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Room type mismatch: a {activity_type} session cannot use a "
+                f"{room[1]} room."
+            ),
+        )
+
+    return day, start_time, end_time
 
 
 def load_saved_schedule_sessions(connection: psycopg.Connection) -> list[dict[str, Any]]:
@@ -111,7 +224,8 @@ def update_schedule_session(
             session = connection.execute(
                 """
                 SELECT ts.instructor_id, ts.activity_type, ts.is_online,
-                       ts.time_slot_id,
+                       ts.time_slot_id, ts.room_id, session_lock.time_slot_id,
+                       session_lock.room_id,
                        (session_lock.time_slot_id IS NOT NULL) AS is_locked
                 FROM timetable_sessions ts
                 LEFT JOIN timetable_session_locks session_lock
@@ -126,11 +240,33 @@ def update_schedule_session(
             ).fetchone()
             if session is None:
                 raise HTTPException(status_code=404, detail="Scheduled session not found.")
-            instructor_id, activity_type, is_online, current_time_slot_id, is_locked = session
-            if is_locked and update.time_slot_id != current_time_slot_id:
+            (
+                instructor_id,
+                activity_type,
+                is_online,
+                current_time_slot_id,
+                current_room_id,
+                locked_time_slot_id,
+                locked_room_id,
+                is_locked,
+            ) = session
+            target_time_slot_id = (
+                update.time_slot_id
+                if "time_slot_id" in update.model_fields_set
+                else current_time_slot_id
+            )
+            target_room_id = (
+                update.room_id
+                if "room_id" in update.model_fields_set
+                else current_room_id
+            )
+            if is_locked and (
+                target_time_slot_id != locked_time_slot_id
+                or target_room_id != locked_room_id
+            ):
                 raise HTTPException(
                     status_code=409,
-                    detail="This session is locked to its current day and time. Unlock it before moving it.",
+                    detail="This session's room and day/time are locked. Unlock it before changing either.",
                 )
             instructor_id = (
                 update.instructor_id
@@ -147,21 +283,21 @@ def update_schedule_session(
                     raise HTTPException(status_code=404, detail="Instructor not found.")
                 friday_available = instructor[0]
 
-            if update.room_id is not None:
-                room_exists = connection.execute(
-                    "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = %s)",
-                    (update.room_id,),
-                ).fetchone()[0]
-                if not room_exists:
-                    raise HTTPException(status_code=404, detail="Room not found.")
-
-            seconded_lecture = is_seconded_lecture(
-                activity_type, friday_available
-            )
-            _, _, end_time = schedule_slot_window(
+            group_ids = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT group_id FROM session_groups WHERE session_id = %s",
+                    (session_id,),
+                ).fetchall()
+            ]
+            _, _, end_time = _validate_manual_assignment(
                 connection,
-                update.time_slot_id,
-                seconded_lecture and not is_online,
+                activity_type=activity_type,
+                is_online=is_online,
+                group_ids=group_ids,
+                room_id=target_room_id,
+                time_slot_id=target_time_slot_id,
+                friday_available=bool(friday_available),
             )
 
             conflicts = connection.execute(
@@ -221,10 +357,10 @@ def update_schedule_session(
                     ) AS group_conflict
                 """,
                 (
-                    update.time_slot_id,
+                    target_time_slot_id,
                     session_id,
                     end_time,
-                    update.room_id,
+                    target_room_id,
                     instructor_id,
                     session_id,
                 ),
@@ -243,13 +379,6 @@ def update_schedule_session(
                     detail=" ".join(conflict_messages),
                 )
 
-            group_ids = [
-                row[0]
-                for row in connection.execute(
-                    "SELECT group_id FROM session_groups WHERE session_id = %s",
-                    (session_id,),
-                ).fetchall()
-            ]
             connection.execute(
                 "DELETE FROM session_groups WHERE session_id = %s",
                 (session_id,),
@@ -260,7 +389,7 @@ def update_schedule_session(
                 SET room_id = %s, time_slot_id = %s, instructor_id = %s
                 WHERE id = %s
                 """,
-                (update.room_id, update.time_slot_id, instructor_id, session_id),
+                (target_room_id, target_time_slot_id, instructor_id, session_id),
             )
             connection.cursor().executemany(
                 """
@@ -268,7 +397,7 @@ def update_schedule_session(
                 VALUES (%s, %s, %s)
                 """,
                 [
-                    (session_id, update.time_slot_id, group_id)
+                    (session_id, target_time_slot_id, group_id)
                     for group_id in group_ids
                 ],
             )
@@ -368,6 +497,7 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
                     "time_slot_id": row[5],
                     "academic_term_id": row[6],
                     "is_locked": row[7],
+                    "group_ids": [],
                 }
                 for row in rows
             }
@@ -390,14 +520,17 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
                 group_number,
             ) in group_rows:
                 group_ids[session_id].append(group_id)
+                sessions[session_id]["group_ids"].append(group_id)
                 group_keys[session_id].add((academic_term_id, group_number))
 
             first = sessions[update.first_session_id]
             second = sessions[update.second_session_id]
-            if update.swap_time and (first["is_locked"] or second["is_locked"]):
+            if (update.swap_time or update.swap_room) and (
+                first["is_locked"] or second["is_locked"]
+            ):
                 raise HTTPException(
                     status_code=409,
-                    detail="A locked session cannot change time through a swap. Unlock it first.",
+                    detail="A locked session's room and day/time cannot be changed through a swap. Unlock it first.",
                 )
             proposed = {
                 first["id"]: {
@@ -438,23 +571,16 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
                     if session["instructor_id"] is not None
                     else None
                 )
-                seconded_lecture = is_seconded_lecture(
-                    session["activity_type"],
-                    instructor is not None and instructor[0],
-                )
-                day, start_time, end_time = schedule_slot_window(
+                day, start_time, end_time = _validate_manual_assignment(
                     connection,
-                    assignment["time_slot_id"],
-                    seconded_lecture and not session["is_online"],
+                    activity_type=session["activity_type"],
+                    is_online=session["is_online"],
+                    group_ids=session["group_ids"],
+                    room_id=assignment["room_id"],
+                    time_slot_id=assignment["time_slot_id"],
+                    friday_available=bool(instructor is not None and instructor[0]),
                 )
                 assignment_windows[session_id] = (day, start_time, end_time)
-                if assignment["room_id"] is not None:
-                    room_exists = connection.execute(
-                        "SELECT EXISTS (SELECT 1 FROM rooms WHERE id = %s)",
-                        (assignment["room_id"],),
-                    ).fetchone()[0]
-                    if not room_exists:
-                        raise HTTPException(status_code=404, detail="A session room was not found.")
 
                 has_conflict = connection.execute(
                     """
@@ -622,7 +748,7 @@ def set_schedule_session_lock(session_id: int, locked: bool) -> dict[str, Any]:
             session = connection.execute(
                 """
                 SELECT offering_id, academic_term_id, activity_type,
-                       session_number, time_slot_id
+                       session_number, time_slot_id, room_id
                 FROM timetable_sessions
                 WHERE id = %s
                 FOR UPDATE
@@ -631,17 +757,20 @@ def set_schedule_session_lock(session_id: int, locked: bool) -> dict[str, Any]:
             ).fetchone()
             if session is None:
                 raise HTTPException(status_code=404, detail="Scheduled session not found.")
-            offering_id, term_id, activity_type, session_number, time_slot_id = session
+            offering_id, term_id, activity_type, session_number, time_slot_id, room_id = session
             if locked:
                 connection.execute(
                     """
                     INSERT INTO timetable_session_locks
-                        (offering_id, academic_term_id, activity_type, session_number, time_slot_id)
-                    VALUES (%s, %s, %s, %s, %s)
+                        (offering_id, academic_term_id, activity_type, session_number,
+                         time_slot_id, room_id)
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (offering_id, academic_term_id, activity_type, session_number)
-                    DO NOTHING
+                    DO UPDATE SET
+                        time_slot_id = EXCLUDED.time_slot_id,
+                        room_id = EXCLUDED.room_id
                     """,
-                    (offering_id, term_id, activity_type, session_number, time_slot_id),
+                    (offering_id, term_id, activity_type, session_number, time_slot_id, room_id),
                 )
             else:
                 connection.execute(

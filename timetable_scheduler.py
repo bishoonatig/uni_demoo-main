@@ -82,19 +82,23 @@ def _room_class_key(room: Room) -> tuple[int, str | None]:
 
 def _room_fits(room_key: tuple[int, str | None], session: Session) -> bool:
     capacity, room_type = room_key
+    activity_type = session.activity_type.casefold() if session.activity_type else None
     return capacity >= session.student_count and (
         room_type is None
-        or session.activity_type is None
-        or room_type == session.activity_type.casefold()
+        or activity_type is None
+        or activity_type == "section"
+        or room_type == activity_type
     )
 
 
 def _room_type_fits(room_key: tuple[int, str | None], session: Session) -> bool:
     _, room_type = room_key
+    activity_type = session.activity_type.casefold() if session.activity_type else None
     return (
         room_type is None
-        or session.activity_type is None
-        or room_type == session.activity_type.casefold()
+        or activity_type is None
+        or activity_type == "section"
+        or room_type == activity_type
     )
 
 
@@ -125,13 +129,10 @@ def _make_solver(time_limit: float) -> Any:
 def _assign_rooms(
     placements: list[tuple[Session, TimeSlot, TimeSlot | None, tuple[int, str | None]]],
     rooms_by_class: dict[tuple[int, str | None], list[Room]],
+    locked_room_ids: Mapping[int, int] | None = None,
 ) -> dict[int, int]:
-    """Give each session a concrete room.
-
-    The model guarantees that, per room class, no more sessions are busy in any
-    period than there are rooms. Interval graphs are perfect, so a greedy sweep
-    by start time always finds a conflict-free assignment.
-    """
+    """Assign concrete rooms while preserving every explicitly locked room."""
+    locked_room_ids = dict(locked_room_ids or {})
     by_class: dict[tuple[int, str | None], list[tuple[int, int, int]]] = defaultdict(list)
     for session, slot, second_slot, class_key in placements:
         base = slot.day_of_week * 1440
@@ -143,14 +144,45 @@ def _assign_rooms(
     room_for_session: dict[int, int] = {}
     for class_key, items in by_class.items():
         rooms = rooms_by_class[class_key]
-        free_at = {room.room_id: -1 for room in rooms}
+        room_by_id = {room.room_id: room for room in rooms}
+        # Store all already-reserved intervals per physical room. Fixed rooms are
+        # reserved first so an earlier flexible session cannot consume a room
+        # needed by a later locked session.
+        intervals_by_room: dict[int, list[tuple[int, int]]] = {
+            room.room_id: [] for room in rooms
+        }
+        for start, end, session_id in items:
+            fixed_room_id = locked_room_ids.get(session_id)
+            if fixed_room_id is None:
+                continue
+            if fixed_room_id not in room_by_id:
+                raise ScheduleInfeasibleError(
+                    f"Locked room {fixed_room_id} is not compatible with session {session_id}. "
+                    "Unlock the session or choose a compatible room."
+                )
+            if any(
+                start < existing_end and existing_start < end
+                for existing_start, existing_end in intervals_by_room[fixed_room_id]
+            ):
+                raise ScheduleInfeasibleError(
+                    f"Locked room {fixed_room_id} has overlapping locked sessions. "
+                    "Unlock one of them or choose a different room."
+                )
+            intervals_by_room[fixed_room_id].append((start, end))
+            room_for_session[session_id] = fixed_room_id
+
         for start, end, session_id in sorted(items):
+            if session_id in locked_room_ids:
+                continue
             for room in rooms:
-                if free_at[room.room_id] <= start:
-                    free_at[room.room_id] = end
+                if all(
+                    not (start < existing_end and existing_start < end)
+                    for existing_start, existing_end in intervals_by_room[room.room_id]
+                ):
+                    intervals_by_room[room.room_id].append((start, end))
                     room_for_session[session_id] = room.room_id
                     break
-            else:  # pragma: no cover - the model makes this unreachable
+            else:  # pragma: no cover - the CP-SAT model makes this unreachable
                 raise ScheduleInfeasibleError(
                     "Could not assign rooms to the generated timetable."
                 )
@@ -162,6 +194,7 @@ def generate_schedule(
     rooms: list[Room],
     time_slots: list[TimeSlot],
     locked_time_slots: Mapping[int, int] | None = None,
+    locked_room_ids: Mapping[int, int] | None = None,
 ) -> list[Assignment]:
     """Assign each session a compatible room and time without resource conflicts."""
     if not sessions:
@@ -170,7 +203,9 @@ def generate_schedule(
     started = _time.monotonic()
     deadline = started + MAX_SOLVE_SECONDS
     locked_time_slots = dict(locked_time_slots or {})
-    unknown_locked_sessions = set(locked_time_slots) - {session.session_id for session in sessions}
+    locked_room_ids = dict(locked_room_ids or {})
+    session_ids = {session.session_id for session in sessions}
+    unknown_locked_sessions = (set(locked_time_slots) | set(locked_room_ids)) - session_ids
     if unknown_locked_sessions:
         raise ScheduleInfeasibleError(
             "Some locked timetable sessions no longer exist in the current offerings. "
@@ -250,11 +285,26 @@ def generate_schedule(
     for room in rooms:
         rooms_by_class[_room_class_key(room)].append(room)
     classes_by_session: dict[int, list[tuple[int, str | None]]] = {}
+    room_by_id = {room.room_id: room for room in rooms}
     for session in sessions:
         if session.online:
+            if session.session_id in locked_room_ids:
+                raise ScheduleInfeasibleError(
+                    f"Online session {session.session_id} cannot be locked to a physical room."
+                )
             classes_by_session[session.session_id] = []
             continue
-        compatible = [key for key in rooms_by_class if _room_fits(key, session)]
+        fixed_room_id = locked_room_ids.get(session.session_id)
+        if fixed_room_id is not None:
+            fixed_room = room_by_id.get(fixed_room_id)
+            if fixed_room is None or not _room_fits(_room_class_key(fixed_room), session):
+                raise ScheduleInfeasibleError(
+                    f"Locked room {fixed_room_id} is unavailable or incompatible with "
+                    f"session {session.session_id}. Unlock it or choose a compatible room."
+                )
+            compatible = [_room_class_key(fixed_room)]
+        else:
+            compatible = [key for key in rooms_by_class if _room_fits(key, session)]
         if not compatible:
             type_compatible = [
                 key for key in rooms_by_class if _room_type_fits(key, session)
@@ -723,7 +773,9 @@ def generate_schedule(
         second = second_slots_by_session[session.session_id].get(slot.time_slot_id)
         placements.append((session, slot, second, class_key))
 
-    room_for_session = _assign_rooms(placements, rooms_by_class)
+    room_for_session = _assign_rooms(
+        placements, rooms_by_class, locked_room_ids=locked_room_ids
+    )
     logger.info("timetable total %.2fs", _time.monotonic() - started)
     return [
         Assignment(

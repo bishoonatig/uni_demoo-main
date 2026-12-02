@@ -8,6 +8,8 @@ from schemas.schedule import ScheduleSessionSwap, ScheduleSessionUpdate
 from services.session_service import (
     delete_schedule_session as svc_delete_schedule_session,
     get_saved_schedule as svc_get_saved_schedule,
+    lock_schedule_session as svc_lock_schedule_session,
+    unlock_schedule_session as svc_unlock_schedule_session,
     swap_schedule_sessions as svc_swap_schedule_sessions,
     update_schedule_session as svc_update_schedule_session,
 )
@@ -30,6 +32,16 @@ def update_schedule_session(
 @router.delete("/schedule/sessions/{session_id}")
 def delete_schedule_session(session_id: int) -> dict[str, int]:
     return svc_delete_schedule_session(session_id)
+
+
+@router.post("/schedule/sessions/{session_id}/lock")
+def lock_schedule_session(session_id: int) -> dict[str, Any]:
+    return svc_lock_schedule_session(session_id)
+
+
+@router.delete("/schedule/sessions/{session_id}/lock")
+def unlock_schedule_session(session_id: int) -> dict[str, Any]:
+    return svc_unlock_schedule_session(session_id)
 
 
 @router.post("/schedule/sessions/swap")

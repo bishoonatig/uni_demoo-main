@@ -664,7 +664,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Quality Assessment v2 integration
+# Quality Assessment integration
 # ---------------------------------------------------------------------------
 
 LOW_SCORE_THRESHOLD = 70.0
@@ -672,39 +672,35 @@ CRITICAL_SCORE_THRESHOLD = 50.0
 
 
 def build_quality_diagnostics(components: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build concise findings for weak Quality Assessment v2 components.
+    """Build concise findings for weak timetable quality components.
 
     This complements (and does not replace) analyze_timetable_bottlenecks().
     The existing detailed bottleneck analysis remains available unchanged.
     """
     recommendations = {
-        "student_daily_workload_balance": (
-            "Student workload is concentrated on a small number of days.",
-            "Redistribute teaching minutes more evenly across the cohort's active days.",
-        ),
-        "attendance_efficiency": (
-            "Students are required to attend on too many distinct days.",
-            "Where hard constraints permit, consolidate each cohort's sessions into fewer days.",
-        ),
         "course_distribution": (
-            "Repeated meetings of some courses are too close together.",
-            "Increase the spacing between repeated sessions of the same course and activity.",
+            "Repeated meetings of some courses are unevenly spaced during the week.",
+            "Distribute repeated meetings more evenly across the weekly timetable, while preserving hard constraints.",
         ),
         "instructor_daily_workload_balance": (
-            "Teaching workload is uneven across instructors' active days.",
-            "Redistribute each instructor's teaching minutes across their active days.",
+            "Some instructors have uneven teaching workloads across their active days.",
+            "Redistribute teaching minutes more evenly across each instructor's active teaching days.",
         ),
         "instructor_schedule_compactness": (
-            "Some instructor schedules contain substantial idle gaps.",
-            "Place each instructor's sessions closer together within the same day.",
+            "Some instructor schedules contain substantial idle gaps between sessions.",
+            "Where constraints permit, place each instructor's sessions closer together within the same day.",
         ),
-        "room_capacity_efficiency": (
+        "instructor_teaching_day_distribution": (
+            "Some instructors are required to attend campus on many different days.",
+            "Where instructor availability and course requirements permit, consolidate each instructor's teaching into fewer days.",
+        ),
+        "room_capacity_fit": (
             "Assigned rooms have substantial unused seating capacity.",
-            "Prefer smaller compatible rooms while preserving the room-capacity hard constraint.",
+            "Prefer smaller compatible rooms while preserving room capacity and room-type hard constraints.",
         ),
         "room_time_utilization": (
-            "The overall room inventory is lightly used during defined timetable periods.",
-            "Review whether the available room inventory or timetable operating window is larger than needed.",
+            "The overall room inventory is lightly used during the defined timetable periods.",
+            "Review room inventory and the timetable operating window; this global metric does not identify a specific underused room.",
         ),
     }
 
@@ -742,6 +738,8 @@ def build_quality_diagnostics(components: list[dict[str, Any]]) -> dict[str, Any
         "limitations": [
             "Findings are based on quality scores and are not proof that a suggested change is feasible.",
             "Hard-constraint validation is separate from quality scoring.",
-            "Low global room-time utilization does not identify which room or period is underused.",
+            "Room-time utilization assumes all rooms are available during every defined time slot because individual room availability is not stored.",
+            "Student course distribution is measured per course-specific student group, not across a student's complete set of courses.",
+            "A low metric score does not prove that a recommended timetable change is feasible.",
         ],
     }

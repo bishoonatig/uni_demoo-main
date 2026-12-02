@@ -99,7 +99,7 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
             locked_rows = connection.execute(
                 """
                 SELECT offering_id, academic_term_id, activity_type,
-                       session_number, time_slot_id
+                       session_number, time_slot_id, room_id
                 FROM timetable_session_locks
                 ORDER BY offering_id, activity_type, session_number
                 """
@@ -197,8 +197,9 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
             in metadata.items()
         }
         locked_time_slots: dict[int, int] = {}
+        locked_room_ids: dict[int, int] = {}
         unmatched_locks = []
-        for offering_id, academic_term_id, activity_type, session_number, time_slot_id in locked_rows:
+        for offering_id, academic_term_id, activity_type, session_number, time_slot_id, room_id in locked_rows:
             key = (offering_id, academic_term_id, activity_type, session_number)
             session_id = session_id_by_lock_key.get(key)
             if session_id is None:
@@ -207,6 +208,8 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
                 )
             else:
                 locked_time_slots[session_id] = time_slot_id
+                if room_id is not None:
+                    locked_room_ids[session_id] = room_id
         if unmatched_locks:
             raise HTTPException(
                 status_code=409,
@@ -221,6 +224,7 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
             [Room(*row) for row in room_rows],
             time_slots,
             locked_time_slots=locked_time_slots,
+            locked_room_ids=locked_room_ids,
         )
 
         sessions_by_id = {
