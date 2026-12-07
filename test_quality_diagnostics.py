@@ -27,7 +27,8 @@ class QualityAssessmentConnection:
         self.quality_rows = [
             (
                 session_id, 1, 1, 30, False, 1, False, "lecture", 101,
-                slot_id, day, time(9), time(10), 11, 20, 1, 101, "CS101", 4,
+                slot_id, day, time(9), time(10), 11, 20, 1, "Fall 2026",
+                101, "CS101", 4,
             )
             for session_id, slot_id, day in ((1, 1, 1), (2, 2, 3))
         ]
@@ -35,7 +36,7 @@ class QualityAssessmentConnection:
             (
                 session_id, 201, 1, "lecture", session_number, 1, "R1", 30,
                 "LECTURE", False, slot_id, day, time(9), time(10), 1,
-                "Instructor A", False, "CS101", 1, 4, 20,
+                "Instructor A", False, "CS101", 1, "Fall 2026", 4, 20,
             )
             for session_id, session_number, slot_id, day in (
                 (1, 1, 1, 1),
@@ -47,6 +48,7 @@ class QualityAssessmentConnection:
             (2, 3, time(9), time(10)),
             (3, 2, time(11), time(12)),
         ]
+        self.rooms = [(1, "R1", 30, "LECTURE")]
 
     def execute(self, query, _params=None):
         if "ts.session_number" in query:
@@ -54,7 +56,7 @@ class QualityAssessmentConnection:
         if "WHERE ts.id = ANY(%s)" in query:
             return FakeResult(self.quality_rows)
         if "SELECT id, name, capacity, room_type FROM rooms" in query:
-            return FakeResult([(1, "R1", 30, "LECTURE")])
+            return FakeResult(self.rooms)
         if "SELECT id, day_of_week, start_time, end_time" in query:
             return FakeResult(self.slots)
         if "SELECT COUNT(*) FROM rooms" in query:
@@ -63,6 +65,23 @@ class QualityAssessmentConnection:
 
 
 class QualityDiagnosticsTests(unittest.TestCase):
+    def _analyze_bottlenecks_on_days(self, day_count):
+        connection = QualityAssessmentConnection()
+        connection.slots = [
+            (day, day, time(9), time(10))
+            for day in range(1, day_count + 1)
+        ]
+        connection.rooms = [(1, "R1", 40, "LECTURE")]
+        connection.bottleneck_rows = [
+            (
+                day, 201, 1, "lecture", day, 1, "R1", 40, "LECTURE", False,
+                day, day, time(9), time(10), 1, "Instructor A", False,
+                "CS101", 1, "Fall 2026", 4, 20,
+            )
+            for day in range(1, day_count + 1)
+        ]
+        return analyze_timetable_bottlenecks(connection)
+
     def test_course_distribution_details_name_the_affected_group_and_course(self):
         result = _course_stream_detail(
             [(1 * 1440 + 9 * 60, 1 * 1440 + 10 * 60),
@@ -91,7 +110,7 @@ class QualityDiagnosticsTests(unittest.TestCase):
             item for item in result["diagnostics"]["findings"]
             if item["key"] == "course_distribution"
         )
-        self.assertEqual(finding["affected"][0]["group"], "Group 4 (term 1)")
+        self.assertEqual(finding["affected"][0]["group"], "Group 4 (term Fall 2026)")
         self.assertEqual(finding["affected"][0]["course"], "CS101")
         self.assertEqual(
             finding["affected"][0]["gaps_between_meetings_hours"],
@@ -99,21 +118,100 @@ class QualityDiagnosticsTests(unittest.TestCase):
         )
         self.assertNotIn("bottlenecks", result["diagnostics"])
         bottlenecks = analyze_timetable_bottlenecks(QualityAssessmentConnection())
-        instructor_days = next(
-            item for item in bottlenecks["findings"]
-            if item["key"] == "instructor_teaching_day_distribution"
+        self.assertNotIn(
+            "instructor_teaching_day_distribution",
+            {item["key"] for item in bottlenecks["findings"]},
         )
         room_usage = next(
             item for item in bottlenecks["findings"]
             if item["key"] == "room_time_utilization"
         )
-        self.assertEqual(
-            instructor_days["affected"][0]["instructor"],
-            "Instructor A",
-        )
         self.assertEqual(room_usage["affected"][0]["room"], "R1")
         self.assertEqual(room_usage["affected"][0]["utilization_percent"], 66.7)
         self.assertIn("flexibility", bottlenecks)
+
+    def test_instructor_day_finding_requires_more_than_five_days(self):
+        five_day_report = self._analyze_bottlenecks_on_days(5)
+        six_day_report = self._analyze_bottlenecks_on_days(6)
+
+        self.assertNotIn(
+            "instructor_teaching_day_distribution",
+            {item["key"] for item in five_day_report["findings"]},
+        )
+        finding = next(
+            item for item in six_day_report["findings"]
+            if item["key"] == "instructor_teaching_day_distribution"
+        )
+        self.assertEqual(finding["affected"][0]["active_days"], 6)
+        self.assertIn("more than five days", finding["title"])
+
+    def test_attendance_spread_finding_requires_four_days(self):
+        three_day_report = self._analyze_bottlenecks_on_days(3)
+        four_day_report = self._analyze_bottlenecks_on_days(4)
+
+        self.assertNotIn(
+            "attendance_spread",
+            {item["key"] for item in three_day_report["findings"]},
+        )
+        finding = next(
+            item for item in four_day_report["findings"]
+            if item["key"] == "attendance_spread"
+        )
+        self.assertEqual(finding["affected"][0]["days"], 4)
+        self.assertIn("four or more days", finding["title"])
+
+    def test_quality_report_includes_all_200_streams_and_academic_term_names(self):
+        connection = QualityAssessmentConnection()
+        connection.quality_rows = [
+            (
+                session_id, 1, 1, 30, False, 1, False, "lecture", 101,
+                slot_id, day, time(9), time(10), group_number + 10, 20, 1,
+                "Fall 2026", 101, "CS101", group_number,
+            )
+            for group_number in range(1, 201)
+            for session_id, slot_id, day in ((1, 1, 1), (2, 2, 3))
+        ]
+
+        result = calculate_timetable_quality(
+            connection,
+            [{"session_id": 1}, {"session_id": 2}],
+        )
+
+        finding = next(
+            item for item in result["diagnostics"]["findings"]
+            if item["key"] == "course_distribution"
+        )
+        self.assertEqual(len(finding["affected"]), 200)
+        self.assertEqual(finding["affected"][0]["group"], "Group 1 (term Fall 2026)")
+
+    def test_bottleneck_report_includes_all_200_affected_sessions_and_term_names(self):
+        connection = QualityAssessmentConnection()
+        connection.bottleneck_rows = [
+            (
+                session_id, 201, 1, "lecture", session_id, 1, "R1", 30,
+                "LECTURE", False, ((session_id - 1) % 3) + 1,
+                (1, 3, 2)[(session_id - 1) % 3], time(9), time(10), 1,
+                "Instructor A", False, "CS101", 1, "Fall 2026",
+                session_id, 10,
+            )
+            for session_id in range(1, 201)
+        ]
+
+        result = analyze_timetable_bottlenecks(connection)
+
+        room_finding = next(
+            item for item in result["findings"]
+            if item["key"] == "room_capacity_mismatch"
+        )
+        flexibility_finding = next(
+            item for item in result["findings"]
+            if item["key"] == "low_scheduling_flexibility"
+        )
+        self.assertEqual(len(room_finding["affected"]), 200)
+        self.assertEqual(len(flexibility_finding["affected"]), 200)
+        self.assertIn("term Fall 2026", flexibility_finding["affected"][0]["groups"][0])
+        self.assertEqual(room_finding["affected"][0]["room_capacity"], 30)
+        self.assertEqual(room_finding["affected"][0]["actual_students"], 10)
 
     def test_improvement_guidance_prioritizes_theoretical_overall_gain(self):
         components = [

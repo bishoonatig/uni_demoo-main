@@ -5,7 +5,7 @@ import os
 import time as _time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 try:
     from ortools.sat.python import cp_model
@@ -190,9 +190,9 @@ def _assign_rooms(
 
 
 def generate_schedule(
-    sessions: list[Session],
-    rooms: list[Room],
-    time_slots: list[TimeSlot],
+    sessions: Sequence[Session],
+    rooms: Sequence[Room],
+    time_slots: Sequence[TimeSlot],
     locked_time_slots: Mapping[int, int] | None = None,
     locked_room_ids: Mapping[int, int] | None = None,
 ) -> list[Assignment]:
@@ -640,7 +640,8 @@ def generate_schedule(
     for instructor_id, days in instructor_day_keys.items():
         pair_count = len(days) * (len(days) - 1) // 2
         instructor_balance_coefficient = max(
-            1, int(18 * objective_scale / (1440 * instructor_count * max(1, pair_count)))
+            1,
+            int(18 * objective_scale / (1440 * instructor_count * max(1, pair_count))),
         )
         for index, first_day in enumerate(days):
             for second_day in days[index + 1 :]:

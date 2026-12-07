@@ -240,7 +240,8 @@ def calculate_timetable_quality(
                ts.activity_type, offering.course_id,
                slot.id, slot.day_of_week, slot.start_time, slot.end_time,
                student_group.id, student_group.student_count,
-               student_group.academic_term_id, student_group.course_id,
+               student_group.academic_term_id, academic_term.name,
+               student_group.course_id,
                course.code, student_group.group_number
         FROM timetable_sessions ts
         JOIN course_offerings offering ON offering.id = ts.offering_id
@@ -253,6 +254,8 @@ def calculate_timetable_quality(
            AND session_group.time_slot_id = ts.time_slot_id
         LEFT JOIN student_groups student_group
             ON student_group.id = session_group.group_id
+        LEFT JOIN academic_terms academic_term
+            ON academic_term.id = student_group.academic_term_id
         WHERE ts.id = ANY(%s)
         ORDER BY ts.id, student_group.id
         """,
@@ -272,7 +275,8 @@ def calculate_timetable_quality(
             session_id, term_id, room_id, room_capacity, is_online,
             instructor_id, friday_available, activity_type, course_id,
             slot_id, day, start_time, end_time, group_id, student_count,
-            group_term_id, group_course_id, course_code, group_number,
+            group_term_id, group_term_name, group_course_id, course_code,
+            group_number,
         ) = row
 
         session_id = int(session_id)
@@ -334,7 +338,7 @@ def calculate_timetable_quality(
         group_id = int(group_id)
         course_codes[int(course_id)] = str(course_code)
         group_labels[group_id] = (
-            f"Group {int(group_number)} (term {int(group_term_id)})"
+            f"Group {int(group_number)} (term {group_term_name or 'Unknown term'})"
         )
         size = int(student_count or 0)
         if size <= 0:
@@ -650,7 +654,7 @@ def calculate_timetable_quality(
                     f"{len(course_distribution_affected)} course/group streams have "
                     "uneven weekly meeting gaps. The listed gap hours repeat cyclically."
                 )
-                finding["affected"] = course_distribution_affected[:8]
+                finding["affected"] = course_distribution_affected
                 break
     diagnostics["target_score_percent"] = 100.0
     diagnostics["potential_overall_points"] = (

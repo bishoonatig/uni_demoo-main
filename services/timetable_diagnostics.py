@@ -112,6 +112,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                COALESCE(instructor.friday_available, FALSE),
                course.code,
                student_group.academic_term_id,
+               academic_term.name,
                student_group.group_number,
                student_group.student_count
         FROM timetable_sessions ts
@@ -125,6 +126,8 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
            AND session_group.time_slot_id = ts.time_slot_id
         LEFT JOIN student_groups student_group
             ON student_group.id = session_group.group_id
+        LEFT JOIN academic_terms academic_term
+            ON academic_term.id = student_group.academic_term_id
         ORDER BY ts.id, student_group.id
         """
     ).fetchall()
@@ -197,8 +200,8 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             session_id, offering_id, term_id, activity_type, session_number,
             room_id, room_name, room_capacity, room_type, is_online,
             slot_id, day, start_time, end_time, instructor_id, instructor_name,
-            friday_available, course_code, group_term_id, group_number,
-            student_count,
+            friday_available, course_code, group_term_id, group_term_name,
+            group_number, student_count,
         ) = row
         sid = int(session_id)
         session = sessions.setdefault(
@@ -237,7 +240,9 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             session["student_count"] += int(student_count or 0)
             group_day_counts[logical_group][int(day)] += 1
             group_days[logical_group].add(int(day))
-            group_labels[logical_group] = f"Group {int(group_number)} (term {int(group_term_id)})"
+            group_labels[logical_group] = (
+                f"Group {int(group_number)} (term {group_term_name or 'Unknown term'})"
+            )
 
     # Session occupancy windows are also used to explain blocked alternatives.
     for session in sessions.values():
@@ -538,10 +543,12 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                             f"#{item['session']['session_number']}"
                         ),
                         "room": item["session"]["room_name"] or "Unassigned room",
+                        "room_capacity": item["session"]["room_capacity"],
                         "occupancy": round(item["occupancy"], 1),
+                        "actual_students": item["session"]["student_count"],
                         "detail": item["room_detail"],
                     }
-                    for item in sorted(room_low_use, key=lambda item: item["occupancy"])[:5]
+                    for item in sorted(room_low_use, key=lambda item: item["occupancy"])
                 ],
             }
         )
@@ -573,7 +580,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                 "affected": sorted(
                     room_utilization_details,
                     key=lambda item: (item["utilization_percent"], item["room"]),
-                )[:5],
+                ),
             }
         )
 
@@ -613,7 +620,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "Inspect the affected groups and their constrained sessions before "
                     "trying to redistribute their weekly workload."
                 ),
-                "affected": sorted(low_student_groups, key=lambda item: item["score"])[:5],
+                "affected": sorted(low_student_groups, key=lambda item: item["score"]),
             }
         )
 
@@ -651,7 +658,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "Review the instructor's available days and the alternative periods "
                     "for their affected sessions."
                 ),
-                "affected": sorted(low_instructors, key=lambda item: item["score"])[:5],
+                "affected": sorted(low_instructors, key=lambda item: item["score"]),
             }
         )
 
@@ -731,7 +738,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                 ),
                 "affected": sorted(
                     low_compactness_instructors, key=lambda item: item["score"]
-                )[:5],
+                ),
             }
         )
 
@@ -741,7 +748,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
         for instructor_id, counts in instructor_day_counts.items():
             active_days = len(counts)
             score = 100.0 * (defined_days - active_days) / (defined_days - 1)
-            if score < 100:
+            if active_days > 5:
                 instructors_with_extra_days.append(
                     {
                         "instructor": instructor_names.get(
@@ -766,11 +773,11 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     ) < 70 else "low",
                     "title": (
                         f"{len(instructors_with_extra_days)} instructor(s) teach "
-                        "on more than one day"
+                        "on more than five days"
                     ),
                     "evidence": (
-                        f"The quality metric scores one active day as 100 and "
-                        f"all {defined_days} defined days as 0."
+                        "Only instructors assigned sessions on more than five distinct "
+                        "teaching days are included."
                     ),
                     "cause": (
                         "The listed instructors' assigned sessions are spread across "
@@ -783,7 +790,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "affected": sorted(
                         instructors_with_extra_days,
                         key=lambda item: (item["score"], item["instructor"]),
-                    )[:5],
+                    ),
                 }
             )
 
@@ -794,17 +801,17 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             "attendance_days": [DAY_NAMES.get(day, str(day)) for day in sorted(days)],
         }
         for group_key, days in group_days.items()
-        if len(days) >= 3
+        if len(days) >= 4
     ]
     if high_attendance_groups:
         findings.append(
             {
                 "key": "attendance_spread",
                 "category": "Attendance efficiency",
-                "severity": "high" if any(item["days"] == 5 for item in high_attendance_groups) else "medium" if any(item["days"] == 4 for item in high_attendance_groups) else "low",
-                "title": f"{len(high_attendance_groups)} group(s) attend on three or more days",
+                "severity": "high" if any(item["days"] >= 5 for item in high_attendance_groups) else "medium",
+                "title": f"{len(high_attendance_groups)} group(s) attend on four or more days",
                 "evidence": (
-                    "These groups use at least three distinct teaching days, which leaves "
+                    "These groups use at least four distinct teaching days, which leaves "
                     "less room to consolidate their weekly sessions."
                 ),
                 "cause": (
@@ -816,7 +823,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "Check whether sessions on lightly loaded days can be moved to days "
                     "where the group already attends, without creating new conflicts."
                 ),
-                "affected": sorted(high_attendance_groups, key=lambda item: (-item["days"], item["group"]))[:5],
+                "affected": sorted(high_attendance_groups, key=lambda item: (-item["days"], item["group"])),
             }
         )
 
@@ -848,7 +855,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "Prioritize these sessions during manual review. A candidate period "
                     "must still be revalidated against all daily group rules before moving."
                 ),
-                "affected": constrained_sessions[:8],
+                "affected": constrained_sessions,
             }
         )
 
