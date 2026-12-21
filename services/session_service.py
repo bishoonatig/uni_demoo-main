@@ -683,10 +683,19 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
                 (session_ids,),
             )
 
-            # Update both sessions in one statement. The previous implementation
-            # moved each session to a temporary free slot first. That made a valid
-            # two-session swap fail whenever the timetable had no spare period.
-            # A single CASE update performs the swap atomically without a temporary slot.
+            # Clear the physical room temporarily so the unique
+            # (term, room, time slot) constraint does not see a transient
+            # duplicate while the two sessions exchange rooms/time slots.
+            # The whole swap runs in one transaction, so no other request can
+            # observe the temporary NULL room ids.
+            connection.execute(
+                """
+                UPDATE timetable_sessions
+                SET room_id = NULL
+                WHERE id = ANY(%s)
+                """,
+                (session_ids,),
+            )
             connection.execute(
                 """
                 UPDATE timetable_sessions
@@ -713,7 +722,7 @@ def swap_schedule_sessions(update: ScheduleSessionSwap) -> dict[str, Any]:
 
             # Restore each session's group links using its new time slot.
             for session_id in session_ids:
-                connection.executemany(
+                connection.cursor().executemany(
                     """
                     INSERT INTO session_groups (session_id, time_slot_id, group_id)
                     VALUES (%s, %s, %s)

@@ -282,6 +282,8 @@ def connect() -> Iterator[Any]:
     try:
         with connection_pool.connection() as connection:
             yield connection
+    except HTTPException:
+        raise
     except PoolTimeout as error:
         raise HTTPException(status_code=503, detail="Could not connect to PostgreSQL.") from error
     except Exception as error:
