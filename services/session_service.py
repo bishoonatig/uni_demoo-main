@@ -10,6 +10,7 @@ from core.database import connect
 from schemas.schedule import ScheduleSessionSwap, ScheduleSessionUpdate
 from services.quality_score import calculate_timetable_quality
 from services.slot_service import schedule_slot_window
+from services.timetable_diagnostics import analyze_timetable_bottlenecks
 
 if TYPE_CHECKING:
     import psycopg
@@ -213,6 +214,28 @@ def get_saved_schedule() -> dict[str, Any]:
             for session in sessions
         ),
     }
+
+
+def get_schedule_quality_diagnostics() -> dict[str, Any]:
+    """Run the detailed schedule analysis separately from the fast score calculation."""
+    try:
+        with connect() as connection:
+            return analyze_timetable_bottlenecks(connection)
+    except Exception as error:
+        if psycopg and isinstance(error, psycopg.errors.UndefinedColumn):
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "The database schema is outdated. Run 02_timetable_schema.sql "
+                    "against this database, then try again."
+                ),
+            ) from error
+        if psycopg and isinstance(error, psycopg.Error):
+            raise HTTPException(
+                status_code=503,
+                detail="Could not load detailed timetable quality diagnostics.",
+            ) from error
+        raise
 
 
 def update_schedule_session(

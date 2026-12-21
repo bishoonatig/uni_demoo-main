@@ -30,6 +30,11 @@ def _minutes(value: time | str | None) -> int | None:
     return value.hour * 60 + value.minute
 
 
+def _format_minutes(value: int) -> str:
+    minute_of_day = value % 1440
+    return f"{minute_of_day // 60:02d}:{minute_of_day % 60:02d}"
+
+
 def _overlaps(first: tuple[int, int], second: tuple[int, int]) -> bool:
     return first[0] < second[1] and second[0] < first[1]
 
@@ -107,6 +112,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                COALESCE(instructor.friday_available, FALSE),
                course.code,
                student_group.academic_term_id,
+               academic_term.name,
                student_group.group_number,
                student_group.student_count
         FROM timetable_sessions ts
@@ -120,6 +126,8 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
            AND session_group.time_slot_id = ts.time_slot_id
         LEFT JOIN student_groups student_group
             ON student_group.id = session_group.group_id
+        LEFT JOIN academic_terms academic_term
+            ON academic_term.id = student_group.academic_term_id
         ORDER BY ts.id, student_group.id
         """
     ).fetchall()
@@ -164,12 +172,24 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
         day: {slot["id"]: index for index, slot in enumerate(day_slots)}
         for day, day_slots in slots_by_day.items()
     }
+    slot_minutes_by_id = {
+        slot["id"]: max(
+            0,
+            int(_minutes(slot["end_time"]) or 0)
+            - int(_minutes(slot["start_time"]) or 0),
+        )
+        for slot in slots
+    }
 
     sessions: dict[int, dict[str, Any]] = {}
     group_day_counts: dict[tuple[int, int], Counter[int]] = defaultdict(Counter)
     group_days: dict[tuple[int, int], set[int]] = defaultdict(set)
     group_labels: dict[tuple[int, int], str] = {}
     instructor_day_counts: dict[int, Counter[int]] = defaultdict(Counter)
+    instructor_day_minutes: dict[int, Counter[int]] = defaultdict(Counter)
+    instructor_day_sessions: dict[int, dict[int, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     instructor_names: dict[int, str] = {}
     group_course_day_counts: dict[tuple[tuple[int, int], int], Counter[str]] = defaultdict(Counter)
     group_day_slot_ids: dict[tuple[tuple[int, int], int], set[int]] = defaultdict(set)
@@ -180,8 +200,8 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             session_id, offering_id, term_id, activity_type, session_number,
             room_id, room_name, room_capacity, room_type, is_online,
             slot_id, day, start_time, end_time, instructor_id, instructor_name,
-            friday_available, course_code, group_term_id, group_number,
-            student_count,
+            friday_available, course_code, group_term_id, group_term_name,
+            group_number, student_count,
         ) = row
         sid = int(session_id)
         session = sessions.setdefault(
@@ -220,7 +240,9 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             session["student_count"] += int(student_count or 0)
             group_day_counts[logical_group][int(day)] += 1
             group_days[logical_group].add(int(day))
-            group_labels[logical_group] = f"Group {int(group_number)} (term {int(group_term_id)})"
+            group_labels[logical_group] = (
+                f"Group {int(group_number)} (term {group_term_name or 'Unknown term'})"
+            )
 
     # Session occupancy windows are also used to explain blocked alternatives.
     for session in sessions.values():
@@ -235,9 +257,15 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             session["occupied_slot_ids"].append(
                 next_slot_by_id[session["slot_id"]]["id"]
             )
+        session["teaching_minutes"] = sum(
+            slot_minutes_by_id.get(slot_id, 0)
+            for slot_id in session["occupied_slot_ids"]
+        )
         if session["instructor_id"] is not None:
             instructor_id = session["instructor_id"]
             instructor_day_counts[instructor_id][session["day"]] += 1
+            instructor_day_minutes[instructor_id][session["day"]] += session["teaching_minutes"]
+            instructor_day_sessions[instructor_id][session["day"]].append(session)
             instructor_names[instructor_id] = session["instructor_name"]
         for logical_group in session["groups"]:
             group_course_day_counts[(logical_group, session["day"])][session["course_code"]] += 1
@@ -247,6 +275,28 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             group_weekly_courses[logical_group].add(session["course_code"])
 
     session_list = list(sessions.values())
+    room_occupied_minutes: Counter[int] = Counter()
+    for session in session_list:
+        if not session["is_online"] and session["room_id"] is not None:
+            room_occupied_minutes[session["room_id"]] += session["teaching_minutes"]
+    available_minutes_per_room = sum(slot_minutes_by_id.values())
+    room_utilization_details = [
+        {
+            "room": room["name"],
+            "utilization_percent": round(
+                100.0 * room_occupied_minutes[room["id"]] / available_minutes_per_room,
+                1,
+            ) if available_minutes_per_room else 0.0,
+            "occupied_minutes": room_occupied_minutes[room["id"]],
+            "available_minutes": available_minutes_per_room,
+        }
+        for room in rooms
+    ]
+    overall_room_utilization = (
+        mean(item["utilization_percent"] for item in room_utilization_details)
+        if room_utilization_details
+        else None
+    )
     room_low_use = []
     smaller_room_opportunities = 0
     smaller_room_blocked = 0
@@ -442,6 +492,15 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                         f"#{session['session_number']}"
                     ),
                     "day": DAY_NAMES.get(session["day"], str(session["day"])),
+                    "period": (
+                        f"{_format_minutes(session['window'][0])}-"
+                        f"{_format_minutes(session['window'][1])}"
+                    ),
+                    "groups": sorted(
+                        group_labels[group] for group in session["groups"]
+                    ),
+                    "instructor": session["instructor_name"],
+                    "room": session["room_name"] or "Unassigned room",
                     "alternatives": alternatives,
                     "eligible_periods_checked": len(eligible_candidates),
                     "main_blockers": [
@@ -457,6 +516,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
         findings.append(
             {
                 "key": "room_capacity_mismatch",
+                "related_metric": "room_capacity_fit",
                 "category": "Room allocation",
                 "severity": "high" if average_occupancy < 40 else "medium",
                 "title": f"{len(room_low_use)} sessions use less than 60% of room capacity",
@@ -483,11 +543,44 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                             f"#{item['session']['session_number']}"
                         ),
                         "room": item["session"]["room_name"] or "Unassigned room",
+                        "room_capacity": item["session"]["room_capacity"],
                         "occupancy": round(item["occupancy"], 1),
+                        "actual_students": item["session"]["student_count"],
                         "detail": item["room_detail"],
                     }
-                    for item in sorted(room_low_use, key=lambda item: item["occupancy"])[:5]
+                    for item in sorted(room_low_use, key=lambda item: item["occupancy"])
                 ],
+            }
+        )
+    if overall_room_utilization is not None and overall_room_utilization < 100:
+        findings.append(
+            {
+                "key": "room_time_utilization",
+                "related_metric": "room_time_utilization",
+                "category": "Room utilization",
+                "severity": "high" if overall_room_utilization < 20
+                else "medium" if overall_room_utilization < 50
+                else "low",
+                "title": (
+                    f"Defined room-time utilization is "
+                    f"{overall_room_utilization:.1f}%"
+                ),
+                "evidence": (
+                    "Per-room figures compare assigned physical teaching minutes with "
+                    "all defined time-slot minutes for that room."
+                ),
+                "cause": (
+                    "The score is lowered by unused room periods across the defined "
+                    "timetable window; it does not mean each room is individually faulty."
+                ),
+                "recommendation": (
+                    "Review the listed rooms with the lowest use. Consolidate assignments "
+                    "only where course, capacity, room-type, group, and instructor rules allow."
+                ),
+                "affected": sorted(
+                    room_utilization_details,
+                    key=lambda item: (item["utilization_percent"], item["room"]),
+                ),
             }
         )
 
@@ -527,21 +620,21 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "Inspect the affected groups and their constrained sessions before "
                     "trying to redistribute their weekly workload."
                 ),
-                "affected": sorted(low_student_groups, key=lambda item: item["score"])[:5],
+                "affected": sorted(low_student_groups, key=lambda item: item["score"]),
             }
         )
 
     low_instructors = []
-    for instructor_id, counts in instructor_day_counts.items():
-        score = _balance_score(list(counts.values()))
-        if score < 80:
+    for instructor_id, minutes_by_day in instructor_day_minutes.items():
+        score = _balance_score(list(minutes_by_day.values()))
+        if score < 100:
             low_instructors.append(
                 {
                     "instructor": instructor_names.get(instructor_id, f"Instructor {instructor_id}"),
                     "score": round(score, 1),
                     "distribution": [
-                        {"day": DAY_NAMES.get(day, str(day)), "sessions": count}
-                        for day, count in sorted(counts.items())
+                        {"day": DAY_NAMES.get(day, str(day)), "teaching_minutes": minutes}
+                        for day, minutes in sorted(minutes_by_day.items())
                     ],
                 }
             )
@@ -549,12 +642,13 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
         findings.append(
             {
                 "key": "instructor_workload_concentration",
+                "related_metric": "instructor_daily_workload_balance",
                 "category": "Instructor workload",
-                "severity": "high" if min(item["score"] for item in low_instructors) < 60 else "medium",
+                "severity": "high" if min(item["score"] for item in low_instructors) < 60 else "medium" if min(item["score"] for item in low_instructors) < 80 else "low",
                 "title": f"{len(low_instructors)} instructor(s) have uneven daily workloads",
                 "evidence": (
-                    "The affected instructors have more sessions concentrated on "
-                    "certain days than on their other teaching days."
+                    "The affected instructors have teaching minutes concentrated on "
+                    "some active days rather than evenly distributed across those days."
                 ),
                 "cause": (
                     "Instructor availability and conflicts with other scheduled sessions "
@@ -564,9 +658,141 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "Review the instructor's available days and the alternative periods "
                     "for their affected sessions."
                 ),
-                "affected": sorted(low_instructors, key=lambda item: item["score"])[:5],
+                "affected": sorted(low_instructors, key=lambda item: item["score"]),
             }
         )
+
+    low_compactness_instructors = []
+    for instructor_id, daily_sessions in instructor_day_sessions.items():
+        daily_scores = []
+        affected_days = []
+        for day, day_sessions in daily_sessions.items():
+            teaching_minutes = sum(
+                session["teaching_minutes"] for session in day_sessions
+            )
+            span_start = min(session["window"][0] for session in day_sessions)
+            span_end = max(session["window"][1] for session in day_sessions)
+            span = span_end - span_start
+            score = 100.0 if span <= 0 else min(100.0, 100.0 * teaching_minutes / span)
+            daily_scores.append(score)
+            if score < 100:
+                affected_days.append(
+                    {
+                        "day": DAY_NAMES.get(day, str(day)),
+                        "compactness_score": round(score, 1),
+                        "idle_gap_minutes": max(0, span - teaching_minutes),
+                        "sessions": [
+                            {
+                                "course": session["course_code"],
+                                "activity": session["activity_type"].title(),
+                                "number": session["session_number"],
+                                "period": (
+                                    f"{_format_minutes(session['window'][0])}-"
+                                    f"{_format_minutes(session['window'][1])}"
+                                ),
+                            }
+                            for session in sorted(
+                                day_sessions, key=lambda item: item["window"][0]
+                            )
+                        ],
+                    }
+                )
+        instructor_score = mean(daily_scores) if daily_scores else 100.0
+        if instructor_score < 100:
+            low_compactness_instructors.append(
+                {
+                    "instructor": instructor_names.get(
+                        instructor_id, f"Instructor {instructor_id}"
+                    ),
+                    "score": round(instructor_score, 1),
+                    "affected_days": affected_days,
+                }
+            )
+    if low_compactness_instructors:
+        findings.append(
+            {
+                "key": "instructor_schedule_compactness",
+                "related_metric": "instructor_schedule_compactness",
+                "category": "Instructor schedule",
+                "severity": "high" if min(
+                    item["score"] for item in low_compactness_instructors
+                ) < 50 else "medium" if min(
+                    item["score"] for item in low_compactness_instructors
+                ) < 70 else "low",
+                "title": (
+                    f"{len(low_compactness_instructors)} instructor(s) have "
+                    "idle gaps between daily sessions"
+                ),
+                "evidence": (
+                    "Daily compactness is teaching time divided by the span from the "
+                    "first session to the last session, matching the quality metric."
+                ),
+                "cause": (
+                    "Sessions on the listed days are separated by unused periods. "
+                    "Shared group, instructor, and room constraints can limit how "
+                    "closely they can be placed."
+                ),
+                "recommendation": (
+                    "Review each listed instructor-day and, where constraints permit, "
+                    "move sessions into the idle periods shown between their classes."
+                ),
+                "affected": sorted(
+                    low_compactness_instructors, key=lambda item: item["score"]
+                ),
+            }
+        )
+
+    defined_days = len(slots_by_day)
+    if defined_days > 1:
+        instructors_with_extra_days = []
+        for instructor_id, counts in instructor_day_counts.items():
+            active_days = len(counts)
+            score = 100.0 * (defined_days - active_days) / (defined_days - 1)
+            if active_days > 5:
+                instructors_with_extra_days.append(
+                    {
+                        "instructor": instructor_names.get(
+                            instructor_id, f"Instructor {instructor_id}"
+                        ),
+                        "score": round(score, 1),
+                        "active_days": active_days,
+                        "teaching_days": [
+                            DAY_NAMES.get(day, str(day))
+                            for day in sorted(counts)
+                        ],
+                    }
+                )
+        if instructors_with_extra_days:
+            findings.append(
+                {
+                    "key": "instructor_teaching_day_distribution",
+                    "related_metric": "instructor_teaching_day_distribution",
+                    "category": "Instructor attendance",
+                    "severity": "medium" if min(
+                        item["score"] for item in instructors_with_extra_days
+                    ) < 70 else "low",
+                    "title": (
+                        f"{len(instructors_with_extra_days)} instructor(s) teach "
+                        "on more than five days"
+                    ),
+                    "evidence": (
+                        "Only instructors assigned sessions on more than five distinct "
+                        "teaching days are included."
+                    ),
+                    "cause": (
+                        "The listed instructors' assigned sessions are spread across "
+                        "multiple days in the current timetable."
+                    ),
+                    "recommendation": (
+                        "Where availability and group constraints permit, consolidate "
+                        "each instructor's sessions onto fewer teaching days."
+                    ),
+                    "affected": sorted(
+                        instructors_with_extra_days,
+                        key=lambda item: (item["score"], item["instructor"]),
+                    ),
+                }
+            )
 
     high_attendance_groups = [
         {
@@ -575,17 +801,17 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             "attendance_days": [DAY_NAMES.get(day, str(day)) for day in sorted(days)],
         }
         for group_key, days in group_days.items()
-        if len(days) >= 3
+        if len(days) >= 4
     ]
     if high_attendance_groups:
         findings.append(
             {
                 "key": "attendance_spread",
                 "category": "Attendance efficiency",
-                "severity": "high" if any(item["days"] == 5 for item in high_attendance_groups) else "medium" if any(item["days"] == 4 for item in high_attendance_groups) else "low",
-                "title": f"{len(high_attendance_groups)} group(s) attend on three or more days",
+                "severity": "high" if any(item["days"] >= 5 for item in high_attendance_groups) else "medium",
+                "title": f"{len(high_attendance_groups)} group(s) attend on four or more days",
                 "evidence": (
-                    "These groups use at least three distinct teaching days, which leaves "
+                    "These groups use at least four distinct teaching days, which leaves "
                     "less room to consolidate their weekly sessions."
                 ),
                 "cause": (
@@ -597,7 +823,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "Check whether sessions on lightly loaded days can be moved to days "
                     "where the group already attends, without creating new conflicts."
                 ),
-                "affected": sorted(high_attendance_groups, key=lambda item: (-item["days"], item["group"]))[:5],
+                "affected": sorted(high_attendance_groups, key=lambda item: (-item["days"], item["group"])),
             }
         )
 
@@ -629,7 +855,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "Prioritize these sessions during manual review. A candidate period "
                     "must still be revalidated against all daily group rules before moving."
                 ),
-                "affected": constrained_sessions[:8],
+                "affected": constrained_sessions,
             }
         )
 
@@ -667,16 +893,30 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
 # Quality Assessment integration
 # ---------------------------------------------------------------------------
 
-LOW_SCORE_THRESHOLD = 70.0
 CRITICAL_SCORE_THRESHOLD = 50.0
 
 
-def build_quality_diagnostics(components: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build concise findings for weak timetable quality components.
+def build_quality_diagnostics(
+    components: list[dict[str, Any]],
+    stakeholder_weights: dict[str, int] | None = None,
+    overall_score_valid: bool = True,
+) -> dict[str, Any]:
+    """Build prioritized improvement guidance for assessed quality components.
 
     This complements (and does not replace) analyze_timetable_bottlenecks().
     The existing detailed bottleneck analysis remains available unchanged.
     """
+    stakeholder_weights = stakeholder_weights or {
+        "students": 33,
+        "instructors": 33,
+        "university": 34,
+    }
+    component_counts = Counter(
+        str(component.get("category", ""))
+        for component in components
+        if component.get("status") == "complete"
+        and component.get("score") is not None
+    )
     recommendations = {
         "course_distribution": (
             "Repeated meetings of some courses are unevenly spaced during the week.",
@@ -704,32 +944,74 @@ def build_quality_diagnostics(components: list[dict[str, Any]]) -> dict[str, Any
         ),
     }
 
-    findings: list[dict[str, str]] = []
+    findings: list[dict[str, Any]] = []
     for component in components:
         score = component.get("score")
+        key = str(component.get("key", "unknown"))
+        label = str(component.get("label") or key.replace("_", " ").title())
+        if component.get("status") == "incomplete":
+            findings.append(
+                {
+                    "key": key,
+                    "category": str(component.get("category", "")),
+                    "severity": "critical",
+                    "title": f"Cannot assess {label}",
+                    "recommendation": component.get(
+                        "explanation",
+                        "Resolve the missing or invalid timetable data, then reassess.",
+                    ),
+                    "score": None,
+                    "target_score_percent": 100.0,
+                    "potential_overall_points": None,
+                }
+            )
+            continue
         if component.get("status") != "complete" or score is None:
             continue
 
         score = float(score)
-        if score >= LOW_SCORE_THRESHOLD:
+        if score >= 100.0:
             continue
 
-        key = str(component.get("key", "unknown"))
         title, recommendation = recommendations.get(
             key,
             ("A quality metric is below the target range.", "Review this metric."),
         )
+        category = str(component.get("category", ""))
+        metric_count = component_counts.get(category, 0)
+        category_weight = stakeholder_weights.get(category)
+        potential_points = (
+            category_weight / metric_count * (100.0 - score) / 100.0
+            if overall_score_valid and metric_count and category_weight is not None
+            else None
+        )
         findings.append(
             {
                 "key": key,
-                "severity": (
-                    "critical" if score < CRITICAL_SCORE_THRESHOLD else "warning"
-                ),
+                "category": category,
+                "severity": "critical" if score < CRITICAL_SCORE_THRESHOLD
+                else "warning" if score < 70.0
+                else "opportunity",
                 "title": title,
                 "recommendation": recommendation,
                 "score": f"{score:.1f}",
+                "target_score_percent": 100.0,
+                "potential_overall_points": (
+                    round(potential_points, 1)
+                    if potential_points is not None
+                    else None
+                ),
             }
         )
+
+    findings.sort(
+        key=lambda item: (
+            -(item["potential_overall_points"] or 0.0),
+            {"critical": 0, "warning": 1, "opportunity": 2}.get(
+                item["severity"], 3
+            ),
+        )
+    )
 
     return {
         "available": True,

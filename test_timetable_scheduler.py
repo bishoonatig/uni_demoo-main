@@ -14,6 +14,7 @@ from app import (
     TEACHING_DAYS,
     normalize_teaching_types,
 )
+from services.optimizers import list_optimizers
 from timetable_scheduler import (
     Room,
     ScheduleInfeasibleError,
@@ -28,6 +29,12 @@ class GenerateScheduleTests(unittest.TestCase):
     def setUp(self):
         self.rooms = [Room(1, 30), Room(2, 15)]
         self.slots = [TimeSlot(1, 0, 540, 600), TimeSlot(2, 0, 600, 660)]
+
+    def test_registered_optimizers_include_cp_sat_and_heuristic_backtracking(self):
+        self.assertEqual(
+            [optimizer["id"] for optimizer in list_optimizers()],
+            ["cp_sat", "heuristic_backtracking"],
+        )
 
     def test_assigns_distinct_slots_for_shared_instructor_and_group(self):
         sessions = [

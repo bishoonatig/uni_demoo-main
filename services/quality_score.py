@@ -42,6 +42,15 @@ METRIC_LABELS = {
 }
 
 WEEK_MINUTES = 7 * 24 * 60
+DAY_LABELS = {
+    1: "Monday",
+    2: "Tuesday",
+    3: "Wednesday",
+    4: "Thursday",
+    5: "Friday",
+    6: "Saturday",
+    7: "Sunday",
+}
 
 
 def _minutes(value: time | str | None) -> int | None:
@@ -106,6 +115,41 @@ def _course_distribution_score(occurrences: list[tuple[int, int]]) -> float:
         return 0.0
     coefficient_of_variation = pstdev(gaps) / average_gap
     return 100.0 / (1.0 + coefficient_of_variation)
+
+
+def _course_stream_detail(
+    occurrences: list[tuple[int, int]],
+    group: str,
+    course: str,
+    activity: str,
+    score: float,
+) -> dict[str, Any]:
+    ordered = sorted(occurrences)
+    gaps = []
+    meetings = []
+    for index, (start, end) in enumerate(ordered):
+        next_start = (
+            ordered[index + 1][0]
+            if index + 1 < len(ordered)
+            else ordered[0][0] + WEEK_MINUTES
+        )
+        gaps.append(round((next_start - end) / 60.0, 1))
+        day = start // 1440
+        start_minute = start % 1440
+        end_minute = end % 1440
+        meetings.append(
+            f"{DAY_LABELS.get(day, f'Day {day}')} "
+            f"{start_minute // 60:02d}:{start_minute % 60:02d}-"
+            f"{end_minute // 60:02d}:{end_minute % 60:02d}"
+        )
+    return {
+        "group": group,
+        "course": course,
+        "activity": activity.title(),
+        "score": round(score, 1),
+        "meetings": meetings,
+        "gaps_between_meetings_hours": gaps,
+    }
 
 
 def _aggregate_categories(
@@ -196,9 +240,12 @@ def calculate_timetable_quality(
                ts.activity_type, offering.course_id,
                slot.id, slot.day_of_week, slot.start_time, slot.end_time,
                student_group.id, student_group.student_count,
-               student_group.academic_term_id, student_group.course_id
+               student_group.academic_term_id, academic_term.name,
+               student_group.course_id,
+               course.code, student_group.group_number
         FROM timetable_sessions ts
         JOIN course_offerings offering ON offering.id = ts.offering_id
+        JOIN courses course ON course.id = offering.course_id
         LEFT JOIN rooms room ON room.id = ts.room_id
         LEFT JOIN instructors instructor ON instructor.id = ts.instructor_id
         LEFT JOIN time_slots slot ON slot.id = ts.time_slot_id
@@ -207,6 +254,8 @@ def calculate_timetable_quality(
            AND session_group.time_slot_id = ts.time_slot_id
         LEFT JOIN student_groups student_group
             ON student_group.id = session_group.group_id
+        LEFT JOIN academic_terms academic_term
+            ON academic_term.id = student_group.academic_term_id
         WHERE ts.id = ANY(%s)
         ORDER BY ts.id, student_group.id
         """,
@@ -215,6 +264,8 @@ def calculate_timetable_quality(
 
     session_info: dict[int, dict[str, Any]] = {}
     group_sizes: dict[int, int] = {}
+    group_labels: dict[int, str] = {}
+    course_codes: dict[int, str] = {}
     invalid_core_data = False
     invalid_group_data = False
     missing_instructor_data = False
@@ -224,7 +275,8 @@ def calculate_timetable_quality(
             session_id, term_id, room_id, room_capacity, is_online,
             instructor_id, friday_available, activity_type, course_id,
             slot_id, day, start_time, end_time, group_id, student_count,
-            group_term_id, group_course_id,
+            group_term_id, group_term_name, group_course_id, course_code,
+            group_number,
         ) = row
 
         session_id = int(session_id)
@@ -260,6 +312,7 @@ def calculate_timetable_quality(
                 "end": end,
                 "duration": end - start,
                 "course_id": int(course_id),
+                "course_code": str(course_code),
                 "activity_type": activity,
                 "double_period": is_double_period,
                 "groups": set(),
@@ -275,6 +328,7 @@ def calculate_timetable_quality(
         if (
             group_term_id is None
             or group_course_id is None
+            or group_number is None
             or int(group_term_id) != int(term_id)
             or int(group_course_id) != int(course_id)
         ):
@@ -282,6 +336,10 @@ def calculate_timetable_quality(
             continue
 
         group_id = int(group_id)
+        course_codes[int(course_id)] = str(course_code)
+        group_labels[group_id] = (
+            f"Group {int(group_number)} (term {group_term_name or 'Unknown term'})"
+        )
         size = int(student_count or 0)
         if size <= 0:
             invalid_group_data = True
@@ -335,6 +393,7 @@ def calculate_timetable_quality(
     group_course_occurrences: dict[
         tuple[int, int, str], list[tuple[int, int]]
     ] = defaultdict(list)
+    course_distribution_affected: list[dict[str, Any]] = []
     physical_sessions: list[dict[str, Any]] = []
 
     for session in session_info.values():
@@ -377,15 +436,26 @@ def calculate_timetable_quality(
     else:
         stream_scores: list[tuple[float, int]] = []
         overlapping_stream = False
-        for (group_id, _course_id, _activity), occurrences in group_course_occurrences.items():
+        for (group_id, course_id, activity), occurrences in group_course_occurrences.items():
             try:
                 score = _course_distribution_score(occurrences)
             except ValueError:
                 overlapping_stream = True
                 break
             stream_scores.append((score, group_sizes[group_id]))
+            if score < 100.0:
+                course_distribution_affected.append(
+                    _course_stream_detail(
+                        occurrences,
+                        group_labels[group_id],
+                        course_codes[course_id],
+                        activity,
+                        score,
+                    )
+                )
 
         if overlapping_stream:
+            course_distribution_affected = []
             course_distribution = _metric(
                 None,
                 "incomplete",
@@ -571,7 +641,25 @@ def calculate_timetable_quality(
                 }
             )
 
-    diagnostics = build_quality_diagnostics(components)
+    diagnostics = build_quality_diagnostics(
+        components,
+        STAKEHOLDER_WEIGHTS,
+        overall_score_valid=overall is not None,
+    )
+    if course_distribution_affected:
+        course_distribution_affected.sort(key=lambda item: item["score"])
+        for finding in diagnostics["findings"]:
+            if finding["key"] == "course_distribution":
+                finding["evidence"] = (
+                    f"{len(course_distribution_affected)} course/group streams have "
+                    "uneven weekly meeting gaps. The listed gap hours repeat cyclically."
+                )
+                finding["affected"] = course_distribution_affected
+                break
+    diagnostics["target_score_percent"] = 100.0
+    diagnostics["potential_overall_points"] = (
+        round(100.0 - overall, 1) if overall is not None else None
+    )
     return {
         "score_percent": round(overall, 1) if overall is not None else None,
         "status": "complete" if overall is not None else "incomplete",
