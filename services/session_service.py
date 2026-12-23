@@ -50,7 +50,7 @@ def _validate_manual_assignment(
         if day not in (5, 6):
             raise HTTPException(
                 status_code=422,
-                detail="Offline seconded lectures must be scheduled on Friday or Saturday.",
+                detail="In-person seconded lectures must be on Friday or Saturday.",
             )
         has_following_period = connection.execute(
             """
@@ -64,7 +64,7 @@ def _validate_manual_assignment(
         if not has_following_period:
             raise HTTPException(
                 status_code=422,
-                detail="An offline seconded lecture needs two consecutive periods.",
+                detail="An in-person seconded lecture needs two periods in a row.",
             )
     elif day == 5 and not friday_available:
         raise HTTPException(
@@ -76,14 +76,14 @@ def _validate_manual_assignment(
         if room_id is not None:
             raise HTTPException(
                 status_code=422,
-                detail="Online sessions cannot be assigned a physical room.",
+                detail="Online classes cannot use a physical room.",
             )
         return day, start_time, end_time
 
     if room_id is None:
         raise HTTPException(
             status_code=422,
-            detail="In-person sessions must be assigned a room.",
+            detail="In-person classes need a room.",
         )
 
     room = connection.execute(
@@ -104,14 +104,14 @@ def _validate_manual_assignment(
     if not group_ids or student_count <= 0:
         raise HTTPException(
             status_code=409,
-            detail="This session has no valid student groups; regenerate the timetable after fixing its groups.",
+            detail="This class has no valid student groups. Fix its groups, then build the timetable again.",
         )
 
     if room[0] < student_count:
         raise HTTPException(
             status_code=409,
             detail=(
-                f"Room capacity is insufficient: this session needs {student_count} seats, "
+                f"Not enough seats: this class needs {student_count} seats, "
                 f"but the selected room has {room[0]}."
             ),
         )
@@ -127,7 +127,7 @@ def _validate_manual_assignment(
         raise HTTPException(
             status_code=409,
             detail=(
-                f"Room type mismatch: a {activity_type} session cannot use a "
+                f"Wrong room type: a {activity_type} class cannot use a "
                 f"{room[1]} room."
             ),
         )
@@ -233,7 +233,7 @@ def get_schedule_quality_diagnostics() -> dict[str, Any]:
         if psycopg and isinstance(error, psycopg.Error):
             raise HTTPException(
                 status_code=503,
-                detail="Could not load detailed timetable quality diagnostics.",
+                detail="Could not load the detailed schedule check.",
             ) from error
         raise
 

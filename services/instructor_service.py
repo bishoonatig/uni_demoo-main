@@ -38,9 +38,9 @@ def update_instructor_permissions(
     """Update instructor part-time and Friday availability attributes."""
     updates = update.model_dump(exclude_unset=True)
     if not updates:
-        raise HTTPException(status_code=422, detail="Choose an instructor attribute to update.")
+        raise HTTPException(status_code=422, detail="Choose an instructor setting to update.")
     if set(updates) - {"part_time", "friday_available"}:
-        raise HTTPException(status_code=422, detail="Invalid instructor attribute.")
+        raise HTTPException(status_code=422, detail="This instructor setting is not valid.")
     try:
         with connect() as connection:
             assignments = sql.SQL(", ").join(
@@ -57,7 +57,7 @@ def update_instructor_permissions(
     except Exception as error:
         if psycopg and isinstance(error, psycopg.Error):
             raise HTTPException(
-                status_code=503, detail="Could not update instructor attributes."
+                status_code=503, detail="Could not update the instructor settings."
             ) from error
         raise
     if row is None:

@@ -39,13 +39,13 @@ def normalize_teaching_types(values: Any) -> list[str]:
     if not isinstance(values, list):
         raise HTTPException(
             status_code=422,
-            detail="Choose one or more teaching types.",
+            detail="Choose one or more class types.",
         )
     normalized = list(dict.fromkeys(str(value).strip().lower() for value in values))
     if not normalized or set(normalized) - COURSE_ACTIVITY_TYPES:
         raise HTTPException(
             status_code=422,
-            detail="Select at least one teaching type: lecture, section, or lab.",
+            detail="Select at least one class type: lecture, section, or lab.",
         )
     return normalized
 
@@ -203,8 +203,8 @@ def prepare_course_offering(
         raise HTTPException(
             status_code=422,
             detail=(
-                "Choose a course and term, enter total students, and select one "
-                "or more teaching types. Instructor is optional."
+                "Choose a course and term, enter the number of students, and select at least one "
+                "class type. Instructor is optional."
             ),
         )
     total_students = values["total_students"]
@@ -215,7 +215,7 @@ def prepare_course_offering(
     ):
         raise HTTPException(
             status_code=422,
-            detail="Course offering total students must be a positive integer.",
+            detail="The number of students in the course offering must be a whole number greater than 0.",
         )
     instructor_id = values["instructor_id"]
     if instructor_id is not None:
@@ -235,7 +235,7 @@ def prepare_course_offering(
     if values["lecture_online"] and "lecture" not in teaching_types:
         raise HTTPException(
             status_code=422,
-            detail="Online delivery can only be selected when Lecture is included.",
+            detail="You can set lectures to online only when Lecture is selected.",
         )
     course = connection.execute(
         "SELECT id FROM courses WHERE id = %s",

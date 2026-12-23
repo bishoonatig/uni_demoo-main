@@ -277,7 +277,7 @@ def connect() -> Iterator[Any]:
     if connection_pool is None:
         raise HTTPException(
             status_code=503,
-            detail="Set DATABASE_URL in .env to connect the app to PostgreSQL.",
+            detail="Set DATABASE_URL in .env so the app can connect to the database.",
         )
     try:
         with connection_pool.connection() as connection:
@@ -285,6 +285,6 @@ def connect() -> Iterator[Any]:
     except HTTPException:
         raise
     except PoolTimeout as error:
-        raise HTTPException(status_code=503, detail="Could not connect to PostgreSQL.") from error
+        raise HTTPException(status_code=503, detail="Could not connect to the database.") from error
     except Exception as error:
         raise HTTPException(status_code=503, detail=f"Database connection error: {error}") from error

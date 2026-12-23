@@ -52,7 +52,7 @@ class GenerateScheduleTests(unittest.TestCase):
     def test_rejects_session_with_no_room_large_enough(self):
         with self.assertRaisesRegex(
             ScheduleInfeasibleError,
-            r"31 students.*capacity >= 31.*capacity 30",
+            r"31 students.*capacity >= 31.*30 seats",
         ):
             generate_schedule(
                 [Session(1, 10, (100,), 31)], self.rooms, self.slots
@@ -418,7 +418,7 @@ class GenerateScheduleTests(unittest.TestCase):
         )[0]
         self.assertEqual(assignment.time_slot_id, 1)
 
-        with self.assertRaisesRegex(ScheduleInfeasibleError, "two consecutive periods"):
+        with self.assertRaisesRegex(ScheduleInfeasibleError, "two periods in a row"):
             generate_schedule(
                 [session],
                 [Room(1, 30, "LECTURE")],
@@ -451,7 +451,7 @@ class GenerateScheduleTests(unittest.TestCase):
         ]
 
         with self.assertRaisesRegex(
-            ScheduleInfeasibleError, "restricted to Friday or Saturday"
+            ScheduleInfeasibleError, "must be on Friday or Saturday"
         ):
             generate_schedule(
                 sessions,
@@ -543,7 +543,7 @@ class GenerateScheduleTests(unittest.TestCase):
 
 class CohortGroupGenerationTests(unittest.TestCase):
     def test_instructor_must_have_at_least_one_teaching_type(self):
-        with self.assertRaisesRegex(Exception, "Select at least one teaching type"):
+        with self.assertRaisesRegex(Exception, "Select at least one class type"):
             normalize_teaching_types([])
 
         self.assertEqual(

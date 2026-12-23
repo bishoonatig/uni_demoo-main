@@ -53,14 +53,14 @@ def create_entity(entity: str, values: dict[str, Any]):
     if entity == "student_groups":
         raise HTTPException(
             status_code=405,
-            detail="Student groups are generated automatically from course offering totals.",
+            detail="Student groups are created automatically from course offering totals.",
         )
     config = ENTITIES.get(entity)
     if config is None:
         raise HTTPException(status_code=404, detail="Unknown data type.")
     table, _, allowed_fields = config
     if not values or set(values) - set(allowed_fields):
-        raise HTTPException(status_code=422, detail="Invalid or empty fields.")
+        raise HTTPException(status_code=422, detail="Some fields are empty or not valid.")
     if entity == "courses":
         required_fields = {"code", "name", "department_id"}
         if set(values) != required_fields:
@@ -95,7 +95,7 @@ def create_entity(entity: str, values: dict[str, Any]):
         if psycopg and isinstance(error, psycopg.Error):
             raise HTTPException(
                 status_code=400,
-                detail="Could not save the record; check required fields and references.",
+                detail="Could not save the record. Check the required fields and links to other records.",
             ) from error
         raise
     record = {key: json_value(value) for key, value in zip(columns, row)}
@@ -105,7 +105,7 @@ def create_entity(entity: str, values: dict[str, Any]):
 @router.delete("/data/{entity}/{record_id}")
 def delete_entity(entity: str, record_id: int) -> dict[str, Any]:
     if entity not in DELETABLE_ENTITIES:
-        raise HTTPException(status_code=404, detail="Unknown or non-deletable data type.")
+        raise HTTPException(status_code=404, detail="This record type cannot be deleted.")
     table, primary_key, _ = ENTITIES[entity]
     invalidated_terms: list[int] = []
     try:
@@ -124,7 +124,7 @@ def delete_entity(entity: str, record_id: int) -> dict[str, Any]:
         if psycopg and isinstance(error, psycopg.errors.ForeignKeyViolation):
             raise HTTPException(
                 status_code=409,
-                detail="Cannot delete this record because it is still used by other records. Delete or update those records first.",
+                detail="Cannot delete this record because other records still use it. Delete or change those records first.",
             ) from error
         if psycopg and isinstance(error, psycopg.Error):
             raise HTTPException(

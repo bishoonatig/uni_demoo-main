@@ -14,11 +14,12 @@ class CPSATOptimizer(BaseTimetableOptimizer):
     """Optimizer utilizing Google OR-Tools CP-SAT Constraint Programming Solver."""
 
     id = "cp_sat"
-    name = "Google OR-Tools CP-SAT"
+    name = "Best Quality (CP-SAT)"
     description = (
-        "Google OR-Tools CP-SAT solver. Preserves all hard timetable constraints "
-        "and optimizes a weighted quality objective within the configured time limit."
+        "Finds the highest quality timetable it can within the time limit. "
+        "Always follows every required scheduling rule. Supports both strategies."
     )
+    supported_modes = ("balanced", "instructor_focused")
 
     def generate_schedule(
         self,
@@ -27,6 +28,7 @@ class CPSATOptimizer(BaseTimetableOptimizer):
         time_slots: Sequence[TimeSlot],
         locked_time_slots: Mapping[int, int] | None = None,
         locked_room_ids: Mapping[int, int] | None = None,
+        optimization_mode: str = "balanced",
     ) -> list[Assignment]:
         from timetable_scheduler import generate_schedule
 
@@ -36,4 +38,5 @@ class CPSATOptimizer(BaseTimetableOptimizer):
             time_slots,
             locked_time_slots=locked_time_slots,
             locked_room_ids=locked_room_ids,
+            optimization_mode=optimization_mode,
         )

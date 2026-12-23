@@ -11,11 +11,62 @@ export const dayNames = [
 export const scheduleDayOrder = [6, 7, 1, 2, 3, 4, 5];
 
 export const DEFAULT_GENERATION_STATUS =
-  "Generate once to schedule all terms together and avoid instructor or room conflicts.";
+  "Build a timetable once to schedule all terms together and avoid clashes between instructors and rooms.";
+
+export const DEFAULT_OPTIMIZATION_MODE = "balanced";
+const OPTIMIZATION_MODE_STORAGE_KEY = "aast-optimization-mode";
+const LAST_GENERATION_STORAGE_KEY = "aast-last-generation";
+
+export function loadPersistedOptimizationMode() {
+  try {
+    const value = window.localStorage.getItem(OPTIMIZATION_MODE_STORAGE_KEY);
+    return value ? String(value) : DEFAULT_OPTIMIZATION_MODE;
+  } catch {
+    return DEFAULT_OPTIMIZATION_MODE;
+  }
+}
+
+export function persistOptimizationMode(modeId) {
+  const value = modeId || DEFAULT_OPTIMIZATION_MODE;
+  try {
+    window.localStorage.setItem(OPTIMIZATION_MODE_STORAGE_KEY, value);
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return value;
+}
+
+export function selectOptimizationMode(modeId) {
+  state.selectedOptimizationMode = persistOptimizationMode(modeId);
+  return state.selectedOptimizationMode;
+}
+
+export function loadLastGenerationMeta() {
+  try {
+    const raw = window.localStorage.getItem(LAST_GENERATION_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastGenerationMeta(meta) {
+  if (!meta) return null;
+  try {
+    window.localStorage.setItem(LAST_GENERATION_STORAGE_KEY, JSON.stringify(meta));
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return meta;
+}
 
 export const state = {
   data: {},
   dataReady: false,
+  dataError: "",
+  scheduleError: "",
+  lastGeneration: loadLastGenerationMeta(),
   loadError: "",
   latestSchedule: null,
   savedStale: false,
@@ -32,6 +83,8 @@ export const state = {
   optimizersLoaded: false,
   optimizerError: "",
   selectedOptimizerId: "cp_sat",
+  optimizationModes: [],
+  selectedOptimizationMode: loadPersistedOptimizationMode(),
   generation: {
     running: false,
     status: { kind: "", text: DEFAULT_GENERATION_STATUS },

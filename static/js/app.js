@@ -18,6 +18,7 @@ import {
 import { renderSchedule, renderTimetablePage } from "./schedule.js";
 import { renderQualityPage } from "./quality.js";
 import { renderGenerationPage, loadOptimizers } from "./generation.js";
+import { renderOptimizationPage } from "./optimization.js";
 import { renderDashboard } from "./dashboard.js";
 
 const ENTITY_PATHS = {
@@ -46,7 +47,7 @@ const ROUTES = [
     key: "dashboard",
     path: "dashboard",
     title: "Dashboard",
-    description: "Overview of academic records, timetable status, and system health.",
+    description: "Overview of your records, timetable status, and system health.",
     icon: "dashboard",
     section: "Overview"
   },
@@ -72,29 +73,37 @@ const ROUTES = [
     key: "timetable",
     path: "timetable",
     title: "Timetable",
-    description: "View the saved weekly timetable for a term, group, instructor, or room. Edit, lock, swap, or remove sessions.",
+    description: "View the saved weekly timetable for a term, student group, instructor, or room. Edit, lock, swap, or remove classes.",
     icon: "calendar-days",
+    section: "Scheduling"
+  },
+  {
+    key: "optimization",
+    path: "optimization",
+    title: "Scheduling Strategy",
+    description: "Compare the Balanced Strategy and the Instructor-Focused Strategy, and choose the one used to build the timetable.",
+    icon: "cpu",
     section: "Scheduling"
   },
   {
     key: "generation",
     path: "generation",
     title: "Generation",
-    description: "Build a conflict-free timetable for all academic terms with the selected optimizer.",
+    description: "Build a timetable with no clashes for all academic terms with the selected build method.",
     icon: "sparkles",
     section: "Scheduling"
   },
   {
     key: "diagnostics",
     path: "diagnostics",
-    title: "Diagnostics & Quality",
-    description: "Review the quality assessment, metrics, findings, and limitations for the current timetable.",
+    title: "Schedule Check & Quality",
+    description: "Review the quality score, recommendations, and scheduling rules for the current timetable.",
     icon: "activity",
-    section: "Analysis"
+    section: "Checks"
   }
 ];
 
-const NAV_SECTIONS = ["Overview", "Academic data", "Scheduling", "Analysis"];
+const NAV_SECTIONS = ["Overview", "Academic data", "Scheduling", "Checks"];
 const SIDEBAR_STORAGE_KEY = "aast-sidebar-collapsed";
 
 function setupShellIcons() {
@@ -188,7 +197,7 @@ function buildRouteActions(route) {
       "button",
       { type: "button", class: "btn btn-secondary btn-sm", id: "refreshOverviewButton" },
       iconSpan("refresh", 15),
-      h("span", { class: "btn-label", text: "Refresh overview" })
+      h("span", { class: "btn-label", text: "Refresh dashboard" })
     );
     refreshButton.addEventListener("click", refreshOverview);
     actions.push(refreshButton);
@@ -209,20 +218,66 @@ function buildRouteActions(route) {
 async function refreshOverview() {
   const button = document.getElementById("refreshOverviewButton");
   if (button) button.disabled = true;
-  try {
-    await Promise.all([refreshAllData(), api("/api/health")]);
-    state.db = { status: "connected", message: "PostgreSQL connected" };
-    updateDbIndicators();
-    renderCurrentPage();
-    toast("success", "Overview refreshed.");
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+  await loadAppData({ refresh: true });
+  renderCurrentPage();
+  if (state.dataError || state.scheduleError || state.db.status === "error") {
+    toast("error", "Dashboard refreshed with errors. Some data could not be loaded.");
+  } else {
+    toast("success", "Dashboard refreshed.");
+  }
+  const currentButton = document.getElementById("refreshOverviewButton");
+  if (currentButton) currentButton.disabled = false;
+}
+
+async function loadAppData({ refresh = false } = {}) {
+  const [dataResult, scheduleResult, healthResult] = await Promise.allSettled([
+    refreshAllData(),
+    api("/api/schedule"),
+    api("/api/health")
+  ]);
+  await loadOptimizers();
+
+  if (dataResult.status === "fulfilled") {
+    state.dataError = "";
+  } else {
+    const detail = dataResult.reason instanceof Error ? dataResult.reason.message : String(dataResult.reason);
+    state.dataError = detail;
+  }
+  state.dataReady = true;
+
+  if (scheduleResult.status === "fulfilled") {
+    state.scheduleError = "";
+    const savedSchedule = scheduleResult.value;
+    if (savedSchedule.sessions?.length) {
+      if (savedSchedule.is_current) {
+        renderSchedule(savedSchedule);
+        setGenerationStatus(
+          "success",
+          `${savedSchedule.scheduled_sessions} saved classes loaded. Choose a term to view its timetable.`
+        );
+      } else {
+        state.savedStale = true;
+        setGenerationStatus(
+          "error",
+          "The saved timetable uses old scheduling rules. Generate a new timetable to apply the current rules."
+        );
+      }
+    }
+  } else {
+    const detail = scheduleResult.reason instanceof Error ? scheduleResult.reason.message : String(scheduleResult.reason);
+    state.scheduleError = detail;
+  }
+
+  if (healthResult.status === "fulfilled") {
+    state.db = { status: "connected", message: "Database connected" };
+  } else {
+    const detail = healthResult.reason instanceof Error ? healthResult.reason.message : String(healthResult.reason);
     state.db = { status: "error", message: `Database unavailable: ${detail}` };
-    updateDbIndicators();
-    toast("error", detail);
-  } finally {
-    const currentButton = document.getElementById("refreshOverviewButton");
-    if (currentButton) currentButton.disabled = false;
+  }
+  updateDbIndicators();
+
+  if (refresh && (state.dataError || state.scheduleError)) {
+    // Keep the page usable; dashboard and pages show their own error states.
   }
 }
 
@@ -238,7 +293,7 @@ function buildLoadError() {
     h("div", { class: "card-body" },
       emptyState({
         iconName: "alert-circle",
-        title: "Could not load application data",
+        title: "Could not load the app data",
         message: state.loadError,
         action: {
           label: "Retry",
@@ -268,6 +323,7 @@ function renderCurrentPage() {
   if (route.key === "dashboard") renderDashboard(root);
   else if (route.entity) renderEntityPage(route.entity, root);
   else if (route.key === "timetable") renderTimetablePage(root);
+  else if (route.key === "optimization") renderOptimizationPage(root);
   else if (route.key === "generation") renderGenerationPage(root);
   else if (route.key === "diagnostics") renderQualityPage(root);
   window.scrollTo({ top: 0, behavior: "auto" });
@@ -345,39 +401,16 @@ async function bootstrap() {
   renderCurrentPage();
   updateDbIndicators();
 
-  try {
-    const [, savedSchedule] = await Promise.all([
-      refreshAllData(),
-      api("/api/schedule"),
-      loadOptimizers(),
-      api("/api/health")
-    ]);
-    state.dataReady = true;
-    state.db = { status: "connected", message: "PostgreSQL connected" };
-    updateDbIndicators();
-    if (savedSchedule.sessions.length) {
-      if (savedSchedule.is_current) {
-        renderSchedule(savedSchedule);
-        setGenerationStatus(
-          "success",
-          `${savedSchedule.scheduled_sessions} saved sessions loaded. Choose a term to view its schedule.`
-        );
-      } else {
-        state.savedStale = true;
-        setGenerationStatus(
-          "error",
-          "The saved timetable predates the current scheduling rules. Generate a new timetable to apply them."
-        );
-      }
-    }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    state.loadError = detail;
-    state.dataReady = false;
-    state.db = { status: "error", message: `Startup failed: ${detail}` };
-    setGenerationStatus("error", `Could not load application data: ${detail}`);
-    updateDbIndicators();
-    toast("error", `Could not load application data: ${detail}`);
+  await loadAppData();
+
+  if (state.dataError) {
+    toast("error", `Some records could not be loaded: ${state.dataError}`);
+  }
+  if (state.scheduleError) {
+    toast("error", `The saved timetable could not be loaded: ${state.scheduleError}`);
+  }
+  if (state.db.status === "error") {
+    toast("error", state.db.message);
   }
   renderCurrentPage();
 }

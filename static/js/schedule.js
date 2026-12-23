@@ -152,9 +152,9 @@ export function renderTimetablePage(container) {
       emptyState({
         iconName: "calendar-days",
         title: "No timetable yet",
-        message: "Generated sessions will appear here. Generate a timetable to schedule all academic terms together.",
+        message: "Your classes will appear here. Build a timetable to schedule all terms together.",
         action: {
-          label: "Go to generation",
+          label: "Generate timetable",
           onClick: () => {
             window.location.hash = "#/generation";
           }
@@ -236,12 +236,12 @@ export function renderTimetablePage(container) {
     "div",
     { class: "tt-controls" },
     fieldBlock("Academic term", termSelect, null, "tt-term"),
-    fieldBlock("Schedule view", modeSelect),
-    fieldBlock("Target", targetSelect),
+    fieldBlock("View", modeSelect),
+    fieldBlock("Show", targetSelect),
     h(
       "div",
       { class: "tt-filter-row" },
-      h("div", { class: "tt-filter-label" }, iconSpan("filter", 13), h("span", { text: "Display filters" })),
+      h("div", { class: "tt-filter-label" }, iconSpan("filter", 13), h("span", { text: "Filter by" })),
       fieldBlock("Course", courseSelect),
       fieldBlock("Department", departmentSelect),
       h("div", { class: "tt-download" }, downloadButton)
@@ -262,7 +262,7 @@ export function renderTimetablePage(container) {
     resultsHost,
     h("p", {
       class: "footnote",
-      text: "You can edit or remove individual sessions from the timetable. Changes are saved automatically; generating again replaces all manual timetable changes."
+      text: "You can edit or remove single classes in the timetable. Changes are saved automatically. Building the timetable again replaces all manual changes."
     })
   );
 
@@ -371,8 +371,8 @@ function showNoTarget() {
   tt.resultsHost.replaceChildren(
     emptyState({
       iconName: "calendar-days",
-      title: "No sessions",
-      message: "Choose a group, instructor, or room."
+      title: "No classes",
+      message: "Choose a student group, instructor, or room."
     })
   );
   updateSwapControls();
@@ -380,7 +380,7 @@ function showNoTarget() {
 
 function createProgress(score) {
   const value = Math.max(0, Math.min(100, Number(score) || 0));
-  const variant = Number(score) >= 75 ? "good" : Number(score) >= 50 ? "mid" : "bad";
+  const variant = Number(score) >= 85 ? "good" : Number(score) >= 70 ? "ok" : Number(score) >= 55 ? "mid" : "bad";
   return h("div", { class: "progress-track" },
     h("div", { class: `progress-fill ${variant}`, style: { width: `${value}%` } })
   );
@@ -430,7 +430,7 @@ export function renderScheduleView() {
     tt.warningHost.appendChild(
       h("div", { class: "alert alert-warning tt-stale" },
         iconSpan("alert-triangle", 16),
-        h("span", { text: "This saved timetable may be outdated. Generate a new timetable to apply the current scheduling rules." })
+        h("span", { text: "This saved timetable uses old scheduling rules. Generate a new timetable to apply the current rules." })
       )
     );
   }
@@ -446,8 +446,8 @@ function renderGrid(sessions) {
     tt.resultsHost.replaceChildren(
       emptyState({
         iconName: "clock",
-        title: "No weekly time periods",
-        message: "No time slots are defined, so the timetable grid cannot be displayed."
+        title: "No weekly teaching periods",
+        message: "No teaching periods are defined, so the timetable cannot be shown."
       })
     );
     return;
@@ -462,25 +462,30 @@ function renderGrid(sessions) {
     });
   });
 
-  const table = h("table", { class: "timetable-table" });
-  const headRow = h("tr", null, h("th", { class: "time-col", scope: "col", text: "Time" }));
-  scheduleDayOrder.forEach((day) => {
+  const table = h("table", {
+    class: "timetable-table",
+    style: { minWidth: `${140 + periods.length * 260}px` }
+  });
+  const headRow = h("tr", null, h("th", { class: "time-col", scope: "col", text: "Day" }));
+  periods.forEach((period, index) => {
     headRow.appendChild(
-      h("th", { scope: "col", class: day === 5 || day === 6 ? "tt-day-weekend" : "", text: dayNames[day - 1] })
+      h("th", { scope: "col" },
+        h("span", { class: "period-name", text: `Period ${index + 1}` }),
+        h("span", { class: "period-time", text: `${formatTime(period.start_time)}–${formatTime(period.end_time)}` })
+      )
     );
   });
   const thead = h("thead", null, headRow);
   const tbody = h("tbody");
   const timeSlots = state.data.time_slots || [];
 
-  periods.forEach((period, index) => {
+  scheduleDayOrder.forEach((day) => {
     const row = h("tr", null,
       h("th", { class: "time-cell", scope: "row" },
-        h("span", { class: "period-name", text: `Period ${index + 1}` }),
-        h("span", { class: "period-time", text: `${formatTime(period.start_time)}–${formatTime(period.end_time)}` })
+        h("span", { class: "period-name", text: dayNames[day - 1] })
       )
     );
-    scheduleDayOrder.forEach((day) => {
+    periods.forEach((period) => {
       const slot = timeSlots.find(
         (item) => item.day_of_week === day && item.start_time === period.start_time
       );
@@ -523,7 +528,7 @@ function createSessionCard(session, roomsById, groupsById) {
   const editButton = h("button", {
     type: "button",
     class: "btn btn-ghost btn-xs",
-    title: "Edit session",
+    title: "Edit class",
     "aria-label": `Edit ${label}`
   }, iconSpan("pencil", 13), h("span", { text: "Edit" }));
   editButton.addEventListener("click", () => startScheduleSessionEdit(session));
@@ -531,7 +536,7 @@ function createSessionCard(session, roomsById, groupsById) {
   const removeButton = h("button", {
     type: "button",
     class: "btn btn-ghost btn-xs danger",
-    title: session.is_locked ? "Unlock this session before removing it" : "Remove session",
+    title: session.is_locked ? "Unlock this class before removing it" : "Remove class",
     "aria-label": `Remove ${label}`,
     disabled: Boolean(session.is_locked)
   }, iconSpan("trash", 13), h("span", { text: "Remove" }));
@@ -540,7 +545,7 @@ function createSessionCard(session, roomsById, groupsById) {
   const swapButton = h("button", {
     type: "button",
     class: "btn btn-ghost btn-xs",
-    title: session.is_locked ? "Unlock this placement before swapping it" : "Select session to swap",
+    title: session.is_locked ? "Unlock this class before swapping it" : "Select class to swap",
     "aria-label": `${selectedForSwap ? "Unselect" : "Select"} ${label} for swap`,
     disabled: Boolean(session.is_locked) || (state.swapSelection.length === 2 && !selectedForSwap)
   }, iconSpan("swap", 13), h("span", { text: selectedForSwap ? "Selected" : "Swap" }));
@@ -557,8 +562,8 @@ function createSessionCard(session, roomsById, groupsById) {
   const lockButton = h("button", {
     type: "button",
     class: "btn btn-ghost btn-xs",
-    title: session.is_locked ? "Unlock placement" : "Lock placement",
-    "aria-label": `${session.is_locked ? "Unlock" : "Lock"} placement for ${label}`
+    title: session.is_locked ? "Unlock class" : "Lock class",
+    "aria-label": `${session.is_locked ? "Unlock" : "Lock"} class ${label}`
   }, iconSpan(session.is_locked ? "unlock" : "lock", 13), h("span", { text: session.is_locked ? "Unlock" : "Lock" }));
   lockButton.addEventListener("click", () => toggleScheduleSessionLock(session));
 
@@ -648,21 +653,21 @@ function startScheduleSessionEdit(session) {
     fieldBlock(
       "Day and time",
       periodSelect,
-      session.is_locked ? "Locked: unlock this session to change its day or time." : null,
+      session.is_locked ? "Locked: unlock this class to change its day or time." : null,
       "full"
     ),
     fieldBlock(
       "Room",
       roomSelect,
-      session.is_online ? "Online sessions cannot be assigned a physical room." : null,
+      session.is_online ? "Online classes cannot use a physical room." : null,
       "full"
     )
   );
 
   const cancelButton = h("button", { type: "button", class: "btn btn-secondary", text: "Cancel" });
-  const saveButton = h("button", { type: "button", class: "btn btn-primary", text: "Save" });
+  const saveButton = h("button", { type: "button", class: "btn btn-primary", text: "Save changes" });
   const modal = openModal({
-    title: "Edit timetable session",
+    title: "Edit class",
     subtitle: `${course?.code || "Course"} · ${titleCase(type)}`,
     content: form,
     footer: [cancelButton, saveButton]
@@ -690,7 +695,7 @@ function startScheduleSessionEdit(session) {
         if (index !== -1) latest.sessions[index] = updated;
       }
       modal.close();
-      toast("success", "Timetable session updated.");
+      toast("success", "Class updated.");
       renderScheduleView();
       await refreshQualityAssessment();
     } catch (error) {
@@ -707,12 +712,12 @@ function startScheduleSessionEdit(session) {
 async function toggleScheduleSessionLock(session) {
   const shouldLock = !session.is_locked;
   const message = shouldLock
-    ? "Lock this session to its current room, day, and time? Future timetable generation will preserve the full placement."
-    : "Unlock this session? Future timetable generation may move it.";
+    ? "Lock this class to its current room, day, and time? Later timetable builds will keep it in the same place."
+    : "Unlock this class? Later timetable builds may move it.";
   const confirmed = await confirmDialog({
-    title: shouldLock ? "Lock session placement" : "Unlock session placement",
+    title: shouldLock ? "Lock class" : "Unlock class",
     message,
-    confirmLabel: shouldLock ? "Lock placement" : "Unlock placement",
+    confirmLabel: shouldLock ? "Lock class" : "Unlock class",
     danger: !shouldLock
   });
   if (!confirmed) return;
@@ -728,8 +733,8 @@ async function toggleScheduleSessionLock(session) {
     toast(
       "success",
       shouldLock
-        ? "Session placement locked. Regeneration will preserve its room and time."
-        : "Session placement unlocked."
+        ? "Class locked. Later builds will keep its room and time."
+        : "Class unlocked."
     );
     renderScheduleView();
     await refreshQualityAssessment();
@@ -740,8 +745,8 @@ async function toggleScheduleSessionLock(session) {
 
 async function deleteScheduleSession(session) {
   const confirmed = await confirmDialog({
-    title: "Remove session",
-    message: "Remove this session from the saved timetable? Generating again will restore it.",
+    title: "Remove class",
+    message: "Remove this class from the saved timetable? Building the timetable again will restore it.",
     confirmLabel: "Remove",
     danger: true
   });
@@ -755,7 +760,7 @@ async function deleteScheduleSession(session) {
     }
     state.swapSelection = state.swapSelection.filter((id) => id !== session.session_id);
     updateSwapControls();
-    toast("success", "Session removed from the saved timetable.");
+    toast("success", "Class removed from the saved timetable.");
     renderScheduleView();
     await refreshQualityAssessment();
   } catch (error) {
@@ -784,7 +789,7 @@ async function swapSelectedScheduleSessions() {
       if (index !== -1) state.latestSchedule.sessions[index] = updated;
     });
     state.swapSelection = [];
-    toast("success", "Sessions swapped and saved.");
+    toast("success", "Classes swapped and saved.");
     updateSwapControls();
     renderScheduleView();
     await refreshQualityAssessment();
@@ -826,12 +831,12 @@ export function invalidateSchedule(terms) {
   }
   state.latestSchedule = null;
   state.swapSelection = [];
-  setGenerationStatus("", "Course offerings changed. Regenerate the timetable.");
+  setGenerationStatus("", "Course offerings changed. Build the timetable again to apply the changes.");
   if (state.currentPage === "diagnostics") renderQualityPage();
   if (tt && tt.root.isConnected) {
     renderTimetablePage(tt.root);
   }
-  toast("info", "Course offerings changed. Regenerate the timetable.");
+  toast("info", "Course offerings changed. Build the timetable again to apply the changes.");
 }
 
 function drawWrappedText(context, value, x, y, maxWidth, lineHeight, maxLines = 3) {
@@ -884,20 +889,23 @@ function downloadScheduleImage() {
 
   const margin = 48;
   const left = margin;
-  const timeColWidth = 150;
+  const dayColWidth = 150;
   const top = 130;
   const headerHeight = 52;
-  const colWidth = (canvas.width - margin * 2 - timeColWidth) / 7;
-  const rowHeight = 190;
+  const colWidth = (canvas.width - margin * 2 - dayColWidth) / periods.length;
+  const rowHeight = (canvas.height - top - headerHeight - margin) / scheduleDayOrder.length;
 
   context.fillStyle = "#0f1b2d";
   context.fillRect(left, top, canvas.width - margin * 2, headerHeight);
   context.fillStyle = "#ffffff";
   context.font = 'bold 15px "Segoe UI", sans-serif';
-  context.fillText("Time", left + 16, top + 32);
-  scheduleDayOrder.forEach((day, index) => {
-    const x = left + timeColWidth + index * colWidth;
-    context.fillText(dayNames[day - 1], x + 14, top + 32);
+  context.fillText("Day", left + 16, top + 32);
+  periods.forEach((period, index) => {
+    const x = left + dayColWidth + index * colWidth;
+    context.fillText(`Period ${index + 1}`, x + 14, top + 22);
+    context.font = '12px "Segoe UI", sans-serif';
+    context.fillText(`${formatTime(period.start_time)}–${formatTime(period.end_time)}`, x + 14, top + 40);
+    context.font = 'bold 15px "Segoe UI", sans-serif';
   });
 
   const sessions = selectedScheduleSessions();
@@ -917,23 +925,20 @@ function downloadScheduleImage() {
   };
   const timeSlots = state.data.time_slots || [];
 
-  periods.forEach((period, rowIndex) => {
-    const y = top + headerHeight + rowIndex * rowHeight;
+  scheduleDayOrder.forEach((day, dayIndex) => {
+    const y = top + headerHeight + dayIndex * rowHeight;
     context.fillStyle = "#f1f5f9";
-    context.fillRect(left, y, timeColWidth, rowHeight);
+    context.fillRect(left, y, dayColWidth, rowHeight);
     context.strokeStyle = "#cbd5e1";
     context.lineWidth = 1;
-    context.strokeRect(left, y, timeColWidth, rowHeight);
+    context.strokeRect(left, y, dayColWidth, rowHeight);
     context.fillStyle = "#0f1b2d";
     context.font = 'bold 14px "Segoe UI", sans-serif';
-    context.fillText(`Period ${rowIndex + 1}`, left + 14, y + 34);
-    context.fillStyle = "#667085";
-    context.font = '12px "Segoe UI", sans-serif';
-    context.fillText(`${formatTime(period.start_time)}–${formatTime(period.end_time)}`, left + 14, y + 55);
+    context.fillText(dayNames[day - 1], left + 14, y + 34);
 
-    scheduleDayOrder.forEach((day, dayIndex) => {
-      const x = left + timeColWidth + dayIndex * colWidth;
-      context.fillStyle = dayIndex % 2 ? "#f8fafc" : "#ffffff";
+    periods.forEach((period, periodIndex) => {
+      const x = left + dayColWidth + periodIndex * colWidth;
+      context.fillStyle = periodIndex % 2 ? "#f8fafc" : "#ffffff";
       context.fillRect(x, y, colWidth, rowHeight);
       context.strokeStyle = "#e4e7ec";
       context.lineWidth = 1;
@@ -944,13 +949,14 @@ function downloadScheduleImage() {
       );
       const cellSessions = slot ? sessionsBySlot.get(slot.id) || [] : [];
       const maxCards = 2;
+      const cardH = Math.max(66, Math.floor((rowHeight - 20) / maxCards));
+      const cardGap = 6;
       cellSessions.slice(0, maxCards).forEach((session, index) => {
         const type = String(session.activity_type || "").toLowerCase();
         const palette = colors[type] || colors.lecture;
         const cardX = x + 7;
         const cardW = colWidth - 14;
-        const cardH = 82;
-        const cardY = y + 7 + index * 89;
+        const cardY = y + 7 + index * (cardH + cardGap);
         const offering = getRecord("course_offerings", session.offering_id);
         const course = offering && getRecord("courses", offering.course_id);
         const term = getRecord("academic_terms", session.academic_term_id);
@@ -973,9 +979,9 @@ function downloadScheduleImage() {
           context,
           course ? `${course.code} · ${course.name}` : "Course",
           cardX + 12,
-          cardY + 18,
+          cardY + 17,
           cardW - 20,
-          13,
+          12,
           2
         );
         context.fillStyle = "#475467";
@@ -984,9 +990,9 @@ function downloadScheduleImage() {
           context,
           `${activityLabel}${cadence} · ${session.instructor_name || "Not assigned"}`,
           cardX + 12,
-          cardY + 49,
+          cardY + 44,
           cardW - 20,
-          12,
+          11,
           1
         );
         const roomLabel = session.is_online
@@ -996,9 +1002,9 @@ function downloadScheduleImage() {
           context,
           `${roomLabel} · Groups: ${session.group_ids.map((id) => groupsById[id]?.group_label || "?").join(" + ")}`,
           cardX + 12,
-          cardY + 68,
+          cardY + 60,
           cardW - 20,
-          12,
+          11,
           1
         );
         context.restore();
@@ -1006,7 +1012,7 @@ function downloadScheduleImage() {
       if (cellSessions.length > maxCards) {
         context.fillStyle = "#667085";
         context.font = '11px "Segoe UI", sans-serif';
-        context.fillText(`+${cellSessions.length - maxCards} more`, x + 14, y + rowHeight - 12);
+        context.fillText(`+${cellSessions.length - maxCards} more`, x + 14, y + rowHeight - 10);
       }
     });
   });

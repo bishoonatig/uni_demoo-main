@@ -26,20 +26,26 @@ except ImportError:
 _generate_lock = threading.Lock()
 
 
-def generate_timetable(optimizer_id: str = "cp_sat") -> dict[str, Any]:
+def generate_timetable(
+    optimizer_id: str = "cp_sat", optimization_mode: str = "balanced"
+) -> dict[str, Any]:
     """Acquire generation lock and execute timetable generation with the chosen optimizer."""
     if not _generate_lock.acquire(blocking=False):
         raise HTTPException(
             status_code=409,
-            detail="A timetable is already being generated. Please wait for it to finish.",
+            detail="A timetable is already being built. Please wait for it to finish.",
         )
     try:
-        return _generate_timetable_core(optimizer_id=optimizer_id)
+        return _generate_timetable_core(
+            optimizer_id=optimizer_id, optimization_mode=optimization_mode
+        )
     finally:
         _generate_lock.release()
 
 
-def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
+def _generate_timetable_core(
+    optimizer_id: str = "cp_sat", optimization_mode: str = "balanced"
+) -> dict[str, Any]:
     """Execute timetable generation algorithm and persist assignments."""
     from services.optimizers import get_optimizer
     from timetable_scheduler import (
@@ -48,12 +54,29 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
         ScheduleTimeoutError,
         Session,
         TimeSlot,
+        get_optimization_mode,
     )
+
+    try:
+        mode_id, mode_profile = get_optimization_mode(optimization_mode)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
     try:
         optimizer = get_optimizer(optimizer_id)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+    if mode_id not in optimizer.supported_modes:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"The scheduling strategy '{mode_id}' is not supported by the build "
+                f"method '{optimizer.id}'. Supported strategies: "
+                + ", ".join(optimizer.supported_modes)
+                + "."
+            ),
+        )
 
     try:
         with connect() as connection:
@@ -136,8 +159,8 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
                     status_code=400,
                     detail=(
                         f"Course offering {course_offerings[0][0]} in term "
-                        f"{academic_term_id} needs student groups before the "
-                        "timetable can be generated."
+                        f"{academic_term_id} needs student groups before you can "
+                        "build the timetable."
                     ),
                 )
 
@@ -186,7 +209,7 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
         if not sessions:
             raise HTTPException(
                 status_code=400,
-                detail="No course offerings with weekly sessions were found.",
+                detail="No course offerings with weekly classes were found. Add a course offering first.",
             )
 
         time_slots = [TimeSlot(*row) for row in slot_rows]
@@ -214,8 +237,8 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    "Some saved session locks no longer match the current course offering "
-                    "session counts: " + ", ".join(unmatched_locks) + ". Unlock or restore those sessions before generating."
+                    "Some saved class locks no longer match the current course offering "
+                    "class counts: " + ", ".join(unmatched_locks) + ". Unlock or restore those classes before you build the timetable."
                 ),
             )
 
@@ -225,6 +248,7 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
             time_slots,
             locked_time_slots=locked_time_slots,
             locked_room_ids=locked_room_ids,
+            optimization_mode=mode_id,
         )
 
         sessions_by_id = {
@@ -335,7 +359,7 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
             msg = getattr(diag_msg, "message_primary", None) if diag_msg else str(error)
             raise HTTPException(
                 status_code=503,
-                detail=f"Database operation failed: {msg or str(error)}",
+                detail=f"The database operation failed: {msg or str(error)}",
             ) from error
         raise
     return {
@@ -345,4 +369,7 @@ def _generate_timetable_core(optimizer_id: str = "cp_sat") -> dict[str, Any]:
         "is_current": True,
         "optimizer": optimizer.id,
         "optimizer_name": optimizer.name,
+        "optimization_mode": mode_id,
+        "optimization_mode_name": mode_profile["name"],
+        "optimization_mode_description": mode_profile["description"],
     }

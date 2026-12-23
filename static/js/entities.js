@@ -53,14 +53,14 @@ export const entityDefinitions = {
     singular: "academic term",
     icon: "calendar",
     title: "Academic Terms",
-    description: "Manage the academic terms used to organize course offerings and timetables.",
+    description: "Manage the terms used to group course offerings and timetables.",
     tableTitle: "Academic terms",
     formSubtitle: "Create a term to group offerings and timetables.",
     supportsDeletion: true,
     reverse: true,
     searchPlaceholder: "Search academic terms...",
     emptyIcon: "calendar",
-    emptyMessage: "Use the form to add the first academic term.",
+    emptyMessage: "Use the form to add the first term.",
     fields: [
       { name: "name", label: "Term name", type: "text", placeholder: "e.g. Fall 2026" },
       { name: "start_date", label: "Start date", type: "date", optional: true },
@@ -99,7 +99,7 @@ export const entityDefinitions = {
     singular: "course",
     icon: "book-open",
     title: "Courses",
-    description: "Manage the course catalog and assign each course to a department.",
+    description: "Manage the course list and assign each course to a department.",
     tableTitle: "Courses",
     formSubtitle: "Create a course and link it to a department.",
     supportsDeletion: true,
@@ -135,7 +135,7 @@ export const entityDefinitions = {
     singular: "instructor",
     icon: "users",
     title: "Instructors",
-    description: "Manage teaching staff and their availability rules.",
+    description: "Manage teaching staff and when they can teach.",
     tableTitle: "Instructors",
     formSubtitle: "Add an instructor and set availability.",
     supportsDeletion: true,
@@ -149,10 +149,10 @@ export const entityDefinitions = {
       { name: "part_time", label: "Part-time instructor", type: "checkbox", value: false },
       {
         name: "friday_available",
-        label: "Seconded: Friday / Saturday lecture fallback",
+        label: "Seconded instructor (Friday lecture, Saturday backup)",
         type: "checkbox",
         value: false,
-        help: "Seconded instructors can teach offline lectures on Friday, with Saturday as a fallback."
+        help: "Seconded instructors can teach in-person lectures on Friday, with Saturday as a backup day."
       }
     ],
     columns: [
@@ -165,7 +165,7 @@ export const entityDefinitions = {
             : recordLabel("departments", getRecord("departments", row.department_id))
       },
       { label: "Part-time", render: (row) => instructorToggle(row, "part_time", "Part-time") },
-      { label: "Seconded / Friday", render: (row) => instructorToggle(row, "friday_available", "Seconded / Friday") }
+      { label: "Seconded", render: (row) => instructorToggle(row, "friday_available", "Seconded") }
     ],
     filters: [
       {
@@ -181,7 +181,7 @@ export const entityDefinitions = {
         allLabel: "All",
         options: () => [
           { value: "part_time", label: "Part-time" },
-          { value: "seconded", label: "Seconded / Friday" }
+          { value: "seconded", label: "Seconded" }
         ],
         match: (row, value) => (value === "part_time" ? Boolean(row.part_time) : Boolean(row.friday_available))
       }
@@ -192,9 +192,9 @@ export const entityDefinitions = {
     singular: "room",
     icon: "door",
     title: "Rooms",
-    description: "Manage physical rooms, their capacity, and room type.",
+    description: "Manage rooms, their capacity, and room type.",
     tableTitle: "Rooms",
-    formSubtitle: "Add a room to the room inventory.",
+    formSubtitle: "Add a room to the room list.",
     supportsDeletion: true,
     reverse: true,
     searchPlaceholder: "Search rooms...",
@@ -238,19 +238,19 @@ export const entityDefinitions = {
     singular: "time slot",
     icon: "clock",
     title: "Time Slots",
-    description: "Weekly teaching periods used by the scheduler.",
+    description: "Weekly teaching periods used to build the timetable.",
     tableTitle: "Weekly timetable periods",
     supportsDeletion: false,
     readOnly: true,
     reverse: false,
     searchPlaceholder: "Search time slots...",
     emptyIcon: "clock",
-    emptyMessage: "No weekly time periods are defined.",
+    emptyMessage: "No weekly teaching periods are defined.",
     fields: [],
     columns: [
       { label: "Day", render: (row) => dayNames[row.day_of_week - 1] || "—" },
-      { label: "Period start", render: (row) => formatTime(row.start_time) },
-      { label: "Period end", render: (row) => formatTime(row.end_time) }
+      { label: "Start time", render: (row) => formatTime(row.start_time) },
+      { label: "End time", render: (row) => formatTime(row.end_time) }
     ],
     filters: [
       {
@@ -267,14 +267,14 @@ export const entityDefinitions = {
     singular: "student group",
     icon: "users-round",
     title: "Student Groups",
-    description: "Student groups are generated automatically from course offering totals and cannot be edited manually.",
+    description: "Student groups are created automatically from course offering totals and cannot be edited by hand.",
     tableTitle: "Student groups",
     supportsDeletion: false,
     readOnly: true,
     reverse: false,
     searchPlaceholder: "Search student groups by course, term, or group...",
     emptyIcon: "users-round",
-    emptyMessage: "Student groups are generated automatically from course offering totals.",
+    emptyMessage: "Student groups are created automatically from course offering totals.",
     fields: [],
     columns: [
       { label: "Group", render: (row) => h("span", { class: "code-badge", text: row.group_label }) },
@@ -310,9 +310,9 @@ export const entityDefinitions = {
     singular: "course offering",
     icon: "layers",
     title: "Course Offerings",
-    description: "Assign courses, terms, instructors, and activity types. Student groups are generated from total students.",
+    description: "Assign courses, terms, instructors, and class types. Student groups are created from the total number of students.",
     tableTitle: "Course offerings",
-    formSubtitle: "Create an offering and its automatically generated groups.",
+    formSubtitle: "Create an offering and its automatic student groups.",
     supportsDeletion: true,
     supportsEdit: true,
     reverse: true,
@@ -328,13 +328,13 @@ export const entityDefinitions = {
         label: "Instructor (optional)",
         ref: "instructors",
         optional: true,
-        help: "Every group gets this course's lecture, section, and lab when those activities are selected. Add the course again for another instructor; if several instructors teach the same activity, generation keeps one of them."
+        help: "Every student group gets this course's lecture, section, and lab when selected. Add the course again for another instructor. If several instructors teach the same class type, the builder keeps one of them."
       },
       {
         name: "teaching_types",
-        label: "Activities for this course",
+        label: "Class types for this course",
         type: "multi-select",
-        requiredMessage: "Select at least one teaching type: lecture, section, or lab.",
+        requiredMessage: "Select at least one class type: lecture, section, or lab.",
         options: [
           { value: "lecture", label: "Lecture" },
           { value: "section", label: "Section" },
@@ -367,7 +367,7 @@ export const entityDefinitions = {
       },
       { label: "Students", render: (row) => String(row.total_students) },
       {
-        label: "Activities",
+        label: "Class types",
         render: (row) =>
           h("div", { class: "activity-list" },
             (Array.isArray(row.teaching_types) ? row.teaching_types : []).map((type) =>
@@ -886,7 +886,7 @@ function drawForm() {
   const editing = Boolean(editingOffering);
   const title = editing ? "Edit course offering" : `Add ${definition.singular}`;
   const subtitle = editing
-    ? "Update this offering. Saved timetable for its term will be cleared and must be generated again."
+    ? "Update this offering. The saved timetable for its term will be cleared, and you must build a new one."
     : definition.formSubtitle;
 
   active.formHeaderHost.appendChild(
@@ -1041,14 +1041,14 @@ async function handleFormSubmit(event, form, submitButton) {
       await refreshEntityData(["course_offerings", "student_groups"]);
       invalidateSchedule(result.timetable_invalidated_terms || []);
       const derived = result.derived_sessions || {};
-      const message = `Offering updated: ${result.group_count} groups; ${derived.lectures || 0} lectures, ${derived.sections || 0} sections, ${derived.labs || 0} labs per week.`;
+      const message = `Course offering updated: ${result.group_count} student groups, ${derived.lectures || 0} lectures, ${derived.sections || 0} sections, and ${derived.labs || 0} labs each week.`;
       setInlineStatus(active?.formStatus, message, "success");
       toast("success", message);
     } else if (entity === "time_slots") {
       state.data.time_slots = result;
       drawForm();
       drawTable();
-      const message = `Weekly schedule saved: ${result.length} periods.`;
+      const message = `Weekly teaching periods saved: ${result.length} periods.`;
       setInlineStatus(active?.formStatus, message, "success");
       toast("success", message);
     } else if (entity === "course_offerings") {
@@ -1080,7 +1080,7 @@ async function handleFormSubmit(event, form, submitButton) {
       drawTable();
       invalidateSchedule(result.timetable_invalidated_terms || []);
       const derived = result.derived_sessions || {};
-      const message = `Offering saved: ${result.group_count} groups; ${derived.lectures || 0} lectures, ${derived.sections || 0} sections, ${derived.labs || 0} labs per week.`;
+      const message = `Course offering saved: ${result.group_count} student groups, ${derived.lectures || 0} lectures, ${derived.sections || 0} sections, and ${derived.labs || 0} labs each week.`;
       setInlineStatus(active?.formStatus, message, "success");
       toast("success", message);
     } else {
@@ -1107,7 +1107,7 @@ async function confirmDeleteRecord(entity, row, button) {
   let confirmation = `Delete ${label}?`;
   if (entity === "course_offerings") {
     const course = getRecord("courses", row.course_id);
-    confirmation = `Delete ${course?.code || "this course"} offering? The saved timetable for this term will also be cleared and need to be generated again.`;
+    confirmation = `Delete the ${course?.code || "course"} offering? The saved timetable for this term will also be cleared. Build a new timetable after you delete it.`;
   }
   const confirmed = await confirmDialog({
     title: entity === "course_offerings" ? "Delete course offering" : "Delete record",
@@ -1154,7 +1154,7 @@ async function handleInstructorToggle(row, attribute, label, checkbox) {
     if (state.latestSchedule) {
       if (result.schedule_outdated) {
         state.latestSchedule.is_current = false;
-        const message = "Instructor availability changed. Generate the timetable again to apply the new rules.";
+        const message = "Instructor availability changed. Build the timetable again to apply the new rules.";
         setGenerationStatus("error", message);
         toast("warning", message);
       }

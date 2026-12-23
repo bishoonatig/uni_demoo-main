@@ -18,3 +18,4 @@ class ScheduleSessionSwap(BaseModel):
 
 class GenerateTimetableRequest(BaseModel):
     optimizer: str = "cp_sat"
+    optimization_mode: str = "balanced"

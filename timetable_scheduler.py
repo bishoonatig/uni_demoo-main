@@ -66,6 +66,96 @@ MAX_SOLVE_SECONDS = float(os.getenv("TIMETABLE_MAX_SOLVE_SECONDS", "120"))
 FRIDAY = 5
 SATURDAY = 6
 
+BALANCED_MODE = "balanced"
+INSTRUCTOR_FOCUSED_MODE = "instructor_focused"
+INSTRUCTOR_LONG_SPAN_THRESHOLD = 360  # minutes
+
+# Objective profiles only change soft priorities. Hard constraints below are
+# shared by every mode. Balanced weights are the original weights, unchanged.
+OPTIMIZATION_MODES: dict[str, dict[str, Any]] = {
+    BALANCED_MODE: {
+        "id": BALANCED_MODE,
+        "name": "Balanced Strategy",
+        "description": (
+            "Balances student needs, instructor needs, and "
+            "university room use."
+        ),
+        "uses_fairness": False,
+        "objective_weights": {
+            "student_daily_balance": 12,
+            "student_attendance_days": 11,
+            "student_daily_intensity": 10,
+            "course_meeting_spacing": 10,
+            "instructor_teaching_days": 8,
+            "instructor_daily_balance": 18,
+            "instructor_compactness": 15,
+            "instructor_daily_intensity": 0,
+            "instructor_long_span": 0,
+            "instructor_isolated_day": 0,
+            "fairness_worst_weekly_idle": 0,
+            "fairness_worst_teaching_days": 0,
+            "fairness_worst_daily_span": 0,
+            "room_type_suitability": 8,
+            "seconded_friday_preference": 3,
+        },
+    },
+    INSTRUCTOR_FOCUSED_MODE: {
+        "id": INSTRUCTOR_FOCUSED_MODE,
+        "name": "Instructor-Focused Strategy",
+        "description": (
+            "Gives priority to fewer gaps for instructors, fewer teaching days, "
+            "balanced daily teaching loads, and fair treatment of all "
+            "instructors, while keeping student needs safe."
+        ),
+        "uses_fairness": True,
+        "objective_weights": {
+            "student_daily_balance": 12,
+            "student_attendance_days": 12,
+            "student_daily_intensity": 18,
+            "course_meeting_spacing": 8,
+            "instructor_teaching_days": 36,
+            "instructor_daily_balance": 26,
+            "instructor_compactness": 50,
+            "instructor_daily_intensity": 120,
+            "instructor_long_span": 10,
+            "instructor_isolated_day": 24,
+            "fairness_worst_weekly_idle": 24,
+            "fairness_worst_teaching_days": 20,
+            "fairness_worst_daily_span": 14,
+            "room_type_suitability": 8,
+            "seconded_friday_preference": 3,
+        },
+    },
+}
+
+
+def get_optimization_mode(
+    optimization_mode: str | None,
+) -> tuple[str, dict[str, Any]]:
+    """Return the normalized mode id and profile, or raise ValueError."""
+    mode_id = (optimization_mode or BALANCED_MODE).strip().lower() or BALANCED_MODE
+    if mode_id not in OPTIMIZATION_MODES:
+        available = ", ".join(repr(key) for key in OPTIMIZATION_MODES)
+        raise ValueError(
+            f"Unknown scheduling strategy '{mode_id}'. Available: {available}"
+        )
+    return mode_id, OPTIMIZATION_MODES[mode_id]
+
+
+def list_optimization_modes() -> list[dict[str, Any]]:
+    """Return metadata for all optimization modes for the frontend UI."""
+    return [
+        {
+            "id": profile["id"],
+            "name": profile["name"],
+            "description": profile["description"],
+            "is_default": profile["id"] == BALANCED_MODE,
+            "uses_fairness": profile["uses_fairness"],
+            "objective_weights": dict(profile["objective_weights"]),
+        }
+        for profile in OPTIMIZATION_MODES.values()
+    ]
+
 
 def is_seconded_lecture(session: Session) -> bool:
     return session.friday_available and session.activity_type == "lecture"
@@ -113,7 +203,7 @@ def _worker_count() -> int:
 
 def _make_solver(time_limit: float) -> Any:
     if cp_model is None:
-        raise ScheduleInfeasibleError("Google OR-Tools is not installed or available on this system.")
+        raise ScheduleInfeasibleError("The CP-SAT build method is not available on this system.")
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = max(time_limit, 1.0)
     try:
@@ -157,15 +247,15 @@ def _assign_rooms(
                 continue
             if fixed_room_id not in room_by_id:
                 raise ScheduleInfeasibleError(
-                    f"Locked room {fixed_room_id} is not compatible with session {session_id}. "
-                    "Unlock the session or choose a compatible room."
+                    f"Locked room {fixed_room_id} does not fit class {session_id}. "
+                    "Unlock the class or choose a compatible room."
                 )
             if any(
                 start < existing_end and existing_start < end
                 for existing_start, existing_end in intervals_by_room[fixed_room_id]
             ):
                 raise ScheduleInfeasibleError(
-                    f"Locked room {fixed_room_id} has overlapping locked sessions. "
+                    f"Locked room {fixed_room_id} has two locked classes at the same time. "
                     "Unlock one of them or choose a different room."
                 )
             intervals_by_room[fixed_room_id].append((start, end))
@@ -195,8 +285,12 @@ def generate_schedule(
     time_slots: Sequence[TimeSlot],
     locked_time_slots: Mapping[int, int] | None = None,
     locked_room_ids: Mapping[int, int] | None = None,
+    optimization_mode: str = BALANCED_MODE,
 ) -> list[Assignment]:
     """Assign each session a compatible room and time without resource conflicts."""
+    mode_id, mode_profile = get_optimization_mode(optimization_mode)
+    weights = mode_profile["objective_weights"]
+    logger.info("timetable optimization mode: %s", mode_id)
     if not sessions:
         return []
 
@@ -208,8 +302,8 @@ def generate_schedule(
     unknown_locked_sessions = (set(locked_time_slots) | set(locked_room_ids)) - session_ids
     if unknown_locked_sessions:
         raise ScheduleInfeasibleError(
-            "Some locked timetable sessions no longer exist in the current offerings. "
-            "Review or remove those locks before generating again."
+            "Some locked classes no longer match the current course offerings. "
+            "Review or remove those locks before you build the timetable again."
         )
 
     slots_by_day: dict[int, list[TimeSlot]] = {}
@@ -263,18 +357,18 @@ def generate_schedule(
         if not eligible_slots:
             if locked_slot_id is not None:
                 raise ScheduleInfeasibleError(
-                    f"Locked session {session.session_id} cannot be placed in its saved "
-                    "period under the current teaching rules. Unlock it or choose a "
+                    f"Locked class {session.session_id} cannot be placed in its saved "
+                    "period under the current rules. Unlock it or choose a "
                     "different period."
                 )
             detail = (
-                f"Session {session.session_id} has no eligible teaching slots; "
+                f"Class {session.session_id} has no valid teaching period; "
                 "Friday is available only to seconded instructors."
             )
             if is_seconded_lecture(session) and not session.online:
                 detail += (
-                    " Offline seconded lectures must be on Friday or Saturday "
-                    "and need two consecutive periods."
+                    " In-person seconded lectures must be on Friday or Saturday "
+                    "and need two periods in a row."
                 )
             raise ScheduleInfeasibleError(detail)
         slots_by_session[session.session_id] = eligible_slots
@@ -290,7 +384,7 @@ def generate_schedule(
         if session.online:
             if session.session_id in locked_room_ids:
                 raise ScheduleInfeasibleError(
-                    f"Online session {session.session_id} cannot be locked to a physical room."
+                    f"Online class {session.session_id} cannot be locked to a physical room."
                 )
             classes_by_session[session.session_id] = []
             continue
@@ -299,8 +393,8 @@ def generate_schedule(
             fixed_room = room_by_id.get(fixed_room_id)
             if fixed_room is None or not _room_fits(_room_class_key(fixed_room), session):
                 raise ScheduleInfeasibleError(
-                    f"Locked room {fixed_room_id} is unavailable or incompatible with "
-                    f"session {session.session_id}. Unlock it or choose a compatible room."
+                    f"Locked room {fixed_room_id} is not available or does not fit "
+                    f"class {session.session_id}. Unlock it or choose a compatible room."
                 )
             compatible = [_room_class_key(fixed_room)]
         else:
@@ -312,14 +406,14 @@ def generate_schedule(
             if type_compatible:
                 largest_capacity = max(key[0] for key in type_compatible)
                 raise ScheduleInfeasibleError(
-                    f"Session {session.session_id} ({session.activity_type or 'activity'}, "
-                    f"{session.student_count} students) needs a compatible room with "
-                    f"capacity >= {session.student_count}; the largest compatible room "
-                    f"has capacity {largest_capacity}."
+                    f"Class {session.session_id} ({session.activity_type or 'activity'}, "
+                    f"{session.student_count} students) needs a room with "
+                    f"capacity >= {session.student_count}; the largest matching room "
+                    f"has {largest_capacity} seats."
                 )
             raise ScheduleInfeasibleError(
-                f"Session {session.session_id} ({session.activity_type or 'activity'}) "
-                "has no room of a compatible type."
+                f"Class {session.session_id} ({session.activity_type or 'activity'}) "
+                "has no room of the right type."
             )
         classes_by_session[session.session_id] = compatible
 
@@ -342,7 +436,7 @@ def generate_schedule(
             weekly_group_courses[group_id].add(course_of(session))
 
     if cp_model is None:
-        raise ScheduleInfeasibleError("Google OR-Tools is not installed or available on this system.")
+        raise ScheduleInfeasibleError("The CP-SAT build method is not available on this system.")
 
     model = cp_model.CpModel()
     slot_variables: dict[int, dict[int, cp_model.IntVar]] = {}
@@ -357,7 +451,8 @@ def generate_schedule(
     group_daily_duration_terms: dict[tuple[int, int], list[Any]] = defaultdict(list)
     instructor_daily_duration_terms: dict[tuple[int, int], list[Any]] = defaultdict(list)
     instructor_day_candidates: dict[tuple[int, int], list[tuple[Any, int, int, int]]] = defaultdict(list)
-    capacity_waste_terms: list[Any] = []
+    room_type_mismatch_terms: list[Any] = []
+    seconded_saturday_choices: list[Any] = []
 
     slot_by_id = {item.time_slot_id: item for item in time_slots}
     for session in sessions:
@@ -371,6 +466,12 @@ def generate_schedule(
             choices.append(selected)
             covered = occupied_ids(session, slot)
             day = slot.day_of_week
+            if (
+                is_seconded_lecture(session)
+                and not session.online
+                and day == SATURDAY
+            ):
+                seconded_saturday_choices.append(selected)
             teaching_duration = sum(
                 slot_by_id[slot_id].end_minute - slot_by_id[slot_id].start_minute
                 for slot_id in covered
@@ -406,11 +507,13 @@ def generate_schedule(
                     )
                     for slot_id in covered:
                         class_slot_variables[(class_key, slot_id)].append(room_var)
-                    capacity_waste_terms.append(
-                        room_var
-                        * max(0, class_key[0] - session.student_count)
-                        * teaching_duration
-                    )
+                    if (
+                        session.activity_type is not None
+                        and session.activity_type.casefold() == "section"
+                        and class_key[1] is not None
+                        and class_key[1] != "section"
+                    ):
+                        room_type_mismatch_terms.append(room_var * teaching_duration)
                 # Picking this period means picking exactly one room class.
                 model.Add(sum(options) == selected)
         model.AddExactlyOne(choices)
@@ -508,6 +611,7 @@ def generate_schedule(
     # ------------------------------------------------------------------
     objective_terms: list[Any] = []
     objective_scale = 1_000_000
+    mode_weights = weights
 
     # Student daily workload balance: minimize pairwise differences in total
     # teaching minutes, comparing only days on which the cohort is present.
@@ -527,7 +631,9 @@ def generate_schedule(
         student_balance_coefficient = max(
             1,
             int(
-                12 * objective_scale * group_size_by_id[group_id]
+                mode_weights["student_daily_balance"]
+                * objective_scale
+                * group_size_by_id[group_id]
                 / (1440 * total_student_cohort_weight * max(1, pair_count))
             ),
         )
@@ -553,7 +659,9 @@ def generate_schedule(
         group_id: max(
             1,
             int(
-                11 * objective_scale * group_size_by_id[group_id]
+                mode_weights["student_attendance_days"]
+                * objective_scale
+                * group_size_by_id[group_id]
                 / ((MAX_ATTENDANCE_DAYS - 1) * total_student_cohort_weight)
             ),
         )
@@ -564,8 +672,23 @@ def generate_schedule(
         for (group_id, _), presence in group_presence_variables.items()
     )
 
-    # Course distribution: penalize selected pairs of repeated sessions whose
-    # cyclic weekly gap in either direction is shorter than 24 hours.
+    # Student daily workload intensity: penalize minutes above 300 per day.
+    for (group_id, day), terms in group_daily_duration_terms.items():
+        excess = model.NewIntVar(0, 1440, "student_daily_intensity_excess")
+        model.Add(excess >= sum(terms) - 300)
+        intensity_coefficient = max(
+            1,
+            int(
+                mode_weights["student_daily_intensity"]
+                * objective_scale
+                * group_size_by_id[group_id]
+                / (240 * total_student_cohort_weight)
+            ),
+        )
+        objective_terms.append(excess * intensity_coefficient)
+
+    # Course distribution: encourage repeated meetings to approach the ideal
+    # cyclic start-to-start separation W/k by penalizing pairs closer than W/k.
     course_streams: dict[tuple[int, int, str, bool], list[Session]] = defaultdict(list)
     for group_id, group_sessions in sessions_by_group.items():
         for session in group_sessions:
@@ -581,36 +704,30 @@ def generate_schedule(
     ) or 1
     week_minutes = 7 * 1440
     for (group_id, _, _, _), stream in course_streams.items():
+        stream_size = len(stream)
+        if stream_size < 2:
+            continue
+        ideal_gap = max(1, week_minutes // stream_size)
         course_gap_coefficient = max(
             1,
             int(
-                10 * objective_scale * group_size_by_id[group_id]
-                / (1440 * course_pair_weight)
+                mode_weights["course_meeting_spacing"]
+                * objective_scale
+                * group_size_by_id[group_id]
+                / (max(1440, ideal_gap) * course_pair_weight)
             ),
         )
         for first_index, first_session in enumerate(stream):
             for second_session in stream[first_index + 1 :]:
                 for first_slot in slots_by_session[first_session.session_id]:
                     first_var = slot_variables[first_session.session_id][first_slot.time_slot_id]
-                    first_covered = occupied_ids(first_session, first_slot)
                     first_start = first_slot.day_of_week * 1440 + first_slot.start_minute
-                    first_end = (
-                        first_slot.day_of_week * 1440
-                        + slot_by_id[first_covered[-1]].end_minute
-                    )
                     for second_slot in slots_by_session[second_session.session_id]:
                         second_var = slot_variables[second_session.session_id][second_slot.time_slot_id]
-                        second_covered = occupied_ids(second_session, second_slot)
                         second_start = second_slot.day_of_week * 1440 + second_slot.start_minute
-                        second_end = (
-                            second_slot.day_of_week * 1440
-                            + slot_by_id[second_covered[-1]].end_minute
-                        )
-                        first_to_second = (second_start - first_end) % week_minutes
-                        second_to_first = (first_start - second_end) % week_minutes
-                        spacing_deficit = max(0, 1440 - first_to_second) + max(
-                            0, 1440 - second_to_first
-                        )
+                        clockwise = (second_start - first_start) % week_minutes
+                        separation = min(clockwise, week_minutes - clockwise)
+                        spacing_deficit = max(0, ideal_gap - separation)
                         if spacing_deficit <= 0:
                             continue
                         both_selected = model.NewBoolVar("course_sessions_too_close")
@@ -636,12 +753,26 @@ def generate_schedule(
             model.AddImplication(variable, present)
         model.AddBoolOr([present.Not(), *variables])
 
+    total_instructor_day_options = max(1, len(instructor_day_presence))
+    instructor_day_coefficient = max(
+        1,
+        int(mode_weights["instructor_teaching_days"] * objective_scale / total_instructor_day_options),
+    )
+    objective_terms.extend(
+        presence * instructor_day_coefficient
+        for presence in instructor_day_presence.values()
+    )
+
     instructor_count = max(1, len(instructor_day_keys))
     for instructor_id, days in instructor_day_keys.items():
         pair_count = len(days) * (len(days) - 1) // 2
         instructor_balance_coefficient = max(
             1,
-            int(18 * objective_scale / (1440 * instructor_count * max(1, pair_count))),
+            int(
+                mode_weights["instructor_daily_balance"]
+                * objective_scale
+                / (1440 * instructor_count * max(1, pair_count))
+            ),
         )
         for index, first_day in enumerate(days):
             for second_day in days[index + 1 :]:
@@ -667,11 +798,18 @@ def generate_schedule(
     instructor_days_per_person: dict[int, int] = defaultdict(int)
     for instructor_id, _ in instructor_day_candidates:
         instructor_days_per_person[instructor_id] += 1
+    instructor_idle_by_instructor: dict[int, list[Any]] = defaultdict(list)
+    instructor_day_spans: dict[tuple[int, int], Any] = {}
+    needs_span_variable = (
+        mode_weights["instructor_long_span"] > 0
+        or mode_weights["fairness_worst_daily_span"] > 0
+    )
     for (instructor_id, day), candidates in instructor_day_candidates.items():
         compactness_coefficient = max(
             1,
             int(
-                15 * objective_scale
+                mode_weights["instructor_compactness"]
+                * objective_scale
                 / (720 * instructor_count * max(1, instructor_days_per_person[instructor_id]))
             ),
         )
@@ -687,11 +825,138 @@ def generate_schedule(
         idle_minutes = model.NewIntVar(0, 1440, "instructor_idle_minutes")
         model.Add(idle_minutes == last_end - first_start - teaching_minutes)
         objective_terms.append(idle_minutes * compactness_coefficient)
+        instructor_idle_by_instructor[instructor_id].append(idle_minutes)
 
-    # Room capacity efficiency: prefer the smallest compatible room class.
-    # The denominator (scheduled seat-hours) varies with the chosen room, so
-    # this is an integer-scaled wasted-seat-minute surrogate.
-    max_room_capacity = max((room.capacity for room in rooms), default=1)
+        if mode_weights["instructor_daily_intensity"] > 0:
+            # Avoid concentrating an instructor's whole weekly load on one day.
+            # The penalty starts above 300 teaching minutes (three 100-minute
+            # sessions) and peaks at 540 minutes, matching the student comfort
+            # scale used by the quality assessment.
+            daily_excess = model.NewIntVar(
+                0, 1440, "instructor_daily_intensity_excess"
+            )
+            model.Add(daily_excess >= teaching_minutes - 300)
+            daily_intensity_coefficient = max(
+                1,
+                int(
+                    mode_weights["instructor_daily_intensity"]
+                    * objective_scale
+                    / (
+                        240
+                        * instructor_count
+                        * max(1, instructor_days_per_person[instructor_id])
+                    )
+                ),
+            )
+            objective_terms.append(daily_excess * daily_intensity_coefficient)
+
+        if needs_span_variable:
+            span = model.NewIntVar(0, 1440, "instructor_day_span")
+            model.Add(span == last_end - first_start)
+            instructor_day_spans[(instructor_id, day)] = span
+            if mode_weights["instructor_long_span"] > 0:
+                long_span_excess = model.NewIntVar(0, 1440, "instructor_long_span_excess")
+                model.Add(long_span_excess >= span - INSTRUCTOR_LONG_SPAN_THRESHOLD)
+                long_span_coefficient = max(
+                    1,
+                    int(
+                        mode_weights["instructor_long_span"]
+                        * objective_scale
+                        / (
+                            240
+                            * instructor_count
+                            * max(1, instructor_days_per_person[instructor_id])
+                        )
+                    ),
+                )
+                objective_terms.append(long_span_excess * long_span_coefficient)
+
+    # Instructor-focused extras: isolated single-session teaching days and
+    # minimax fairness terms that protect the worst-placed instructor.
+    if mode_weights["instructor_isolated_day"] > 0:
+        isolated_days: list[Any] = []
+        for (instructor_id, day), variables in instructor_day_variables.items():
+            present = instructor_day_presence[(instructor_id, day)]
+            single = model.NewBoolVar("instructor_isolated_day")
+            model.Add(sum(variables) <= 1).OnlyEnforceIf(single)
+            model.Add(sum(variables) >= 2).OnlyEnforceIf([present, single.Not()])
+            model.AddImplication(single, present)
+            isolated_days.append(single)
+        isolated_coefficient = max(
+            1,
+            int(
+                mode_weights["instructor_isolated_day"]
+                * objective_scale
+                / max(1, total_instructor_day_options)
+            ),
+        )
+        objective_terms.extend(
+            single * isolated_coefficient for single in isolated_days
+        )
+
+    if (
+        mode_weights["fairness_worst_weekly_idle"] > 0
+        and instructor_idle_by_instructor
+    ):
+        worst_weekly_idle = model.NewIntVar(
+            0, 7 * 1440, "worst_instructor_weekly_idle"
+        )
+        for idle_variables in instructor_idle_by_instructor.values():
+            model.Add(worst_weekly_idle >= sum(idle_variables))
+        worst_idle_coefficient = max(
+            1,
+            int(
+                mode_weights["fairness_worst_weekly_idle"]
+                * objective_scale
+                / (7 * 720)
+            ),
+        )
+        objective_terms.append(worst_weekly_idle * worst_idle_coefficient)
+
+    if (
+        mode_weights["fairness_worst_teaching_days"] > 0
+        and instructor_day_keys
+    ):
+        worst_teaching_days = model.NewIntVar(
+            0, 7, "worst_instructor_teaching_days"
+        )
+        for instructor_id, days in instructor_day_keys.items():
+            model.Add(
+                worst_teaching_days
+                >= sum(
+                    instructor_day_presence[(instructor_id, day)]
+                    for day in days
+                )
+            )
+        worst_days_coefficient = max(
+            1,
+            int(
+                mode_weights["fairness_worst_teaching_days"]
+                * objective_scale
+                / 7
+            ),
+        )
+        objective_terms.append(worst_teaching_days * worst_days_coefficient)
+
+    if mode_weights["fairness_worst_daily_span"] > 0 and instructor_day_spans:
+        worst_daily_span = model.NewIntVar(
+            0, 1440, "worst_instructor_daily_span"
+        )
+        for span in instructor_day_spans.values():
+            model.Add(worst_daily_span >= span)
+        worst_span_coefficient = max(
+            1,
+            int(
+                mode_weights["fairness_worst_daily_span"]
+                * objective_scale
+                / 1440
+            ),
+        )
+        objective_terms.append(worst_daily_span * worst_span_coefficient)
+
+    # Room type suitability: prefer the room type intended for the activity.
+    # Room capacity remains a hard constraint only; it is not part of the soft
+    # quality objective because the quality assessment excludes capacity.
     total_physical_minutes = sum(
         max(
             sum(
@@ -703,20 +968,35 @@ def generate_schedule(
         for session in sessions
         if not session.online
     )
-    room_capacity_coefficient = max(
+    room_type_coefficient = max(
         1,
         int(
-            17 * objective_scale
-            / max(1, max_room_capacity * max(1, total_physical_minutes))
+            mode_weights["room_type_suitability"]
+            * objective_scale
+            / max(1, total_physical_minutes)
         ),
     )
     objective_terms.extend(
-        term * room_capacity_coefficient for term in capacity_waste_terms
+        term * room_type_coefficient for term in room_type_mismatch_terms
     )
 
-    # Room time utilization is intentionally not an objective: with all rooms
-    # assumed available in every slot and a fixed set of sessions, occupied
-    # room-minutes are constant regardless of the selected placements.
+    # Documented rule: seconded offline lectures use Friday whenever possible.
+    if seconded_saturday_choices:
+        saturday_coefficient = max(
+            1,
+            int(
+                mode_weights["seconded_friday_preference"]
+                * objective_scale
+                / max(1, len(sessions))
+            ),
+        )
+        objective_terms.extend(
+            choice * saturday_coefficient for choice in seconded_saturday_choices
+        )
+
+    # Room coverage and room-time utilization are descriptive only. They are not
+    # scored and are not part of the soft objective, so the solver never favors
+    # fewer rooms or fewer global in-person days just to raise utilization.
     if objective_terms:
         model.Minimize(sum(objective_terms))
 
@@ -728,7 +1008,7 @@ def generate_schedule(
     def timeout_error() -> ScheduleTimeoutError:
         return ScheduleTimeoutError(
             f"Could not find a valid timetable within {MAX_SOLVE_SECONDS:g} seconds. "
-            "Reduce the number of sessions or add more eligible rooms and time slots, "
+            "Reduce the number of classes or add more suitable rooms and teaching periods, "
             "then try again."
         )
 
@@ -744,11 +1024,11 @@ def generate_schedule(
     if status == cp_model.UNKNOWN:
         raise timeout_error()
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        detail = "No valid timetable exists for these sessions, rooms, and time slots."
+        detail = "No valid timetable exists for these classes, rooms, and teaching periods."
         if any(is_seconded_lecture(session) for session in sessions):
             detail += (
-                " Seconded lectures are restricted to Friday or Saturday, and "
-                "offline lectures need two consecutive periods."
+                " Seconded lectures must be on Friday or Saturday, and "
+                "in-person lectures need two periods in a row."
             )
         raise ScheduleInfeasibleError(detail)
 

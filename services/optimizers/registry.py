@@ -31,6 +31,7 @@ def list_optimizers() -> list[dict[str, Any]]:
             "name": opt.name,
             "description": opt.description,
             "is_default": opt.id == "cp_sat",
+            "supported_modes": list(opt.supported_modes),
         }
         for opt in _OPTIMIZER_REGISTRY.values()
     ]

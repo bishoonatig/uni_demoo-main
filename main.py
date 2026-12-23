@@ -32,8 +32,17 @@ async def lifespan(_: FastAPI):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="University Timetable Generator", lifespan=lifespan)
+    app = FastAPI(title="AAST Campus Timetable Generator", lifespan=lifespan)
     app.include_router(api_router)
+
+    @app.middleware("http")
+    async def revalidate_frontend_assets(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            # Always let the browser check for updated HTML, JS, and CSS.
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
 
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.is_dir():

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time as _time
 from collections import defaultdict
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Mapping, Sequence
 
 from services.optimizers.base import BaseTimetableOptimizer
 from services.optimizers.registry import register_optimizer
@@ -31,10 +31,10 @@ class HeuristicBacktrackingOptimizer(BaseTimetableOptimizer):
     """
 
     id = "heuristic_backtracking"
-    name = "Heuristic Backtracking Solver"
+    name = "Fast Method"
     description = (
-        "Fast heuristic solver using Most-Constrained-Variable-First and Forward "
-        "Checking. Pure Python, fast alternative for baseline comparison."
+        "Builds a valid timetable quickly with a simple step-by-step method. "
+        "Useful as a fast baseline. Supports only the Balanced Strategy."
     )
 
     def generate_schedule(
@@ -42,14 +42,21 @@ class HeuristicBacktrackingOptimizer(BaseTimetableOptimizer):
         sessions: Sequence[Session],
         rooms: Sequence[Room],
         time_slots: Sequence[TimeSlot],
+        locked_time_slots: Mapping[int, int] | None = None,
+        locked_room_ids: Mapping[int, int] | None = None,
+        optimization_mode: str = "balanced",
     ) -> list[Assignment]:
+        if (optimization_mode or "balanced").strip().lower() != "balanced":
+            raise ValueError(
+                "The Fast Method supports only the Balanced Strategy."
+            )
         start_time = _time.time()
         timeout_seconds = 15.0
 
         if not sessions:
             return []
         if not time_slots:
-            raise ScheduleInfeasibleError("No time slots available for scheduling.")
+            raise ScheduleInfeasibleError("No teaching periods are available.")
 
         # Pre-validate room feasibility for in-person sessions
         in_person_sessions = [s for s in sessions if not s.online]
@@ -60,8 +67,8 @@ class HeuristicBacktrackingOptimizer(BaseTimetableOptimizer):
             )
             if not has_fitting_room:
                 raise ScheduleInfeasibleError(
-                    f"Session {s.session_id} has {s.student_count} students and activity {s.activity_type}, "
-                    f"but no matching room exists with sufficient capacity."
+                    f"Class {s.session_id} has {s.student_count} students and type {s.activity_type}, "
+                    f"but no matching room has enough seats."
                 )
 
         # Build consecutive slot pairs for seconded double periods
@@ -214,7 +221,7 @@ class HeuristicBacktrackingOptimizer(BaseTimetableOptimizer):
 
         def backtrack(index: int) -> bool:
             if _time.time() - start_time > timeout_seconds:
-                raise ScheduleTimeoutError("Heuristic solver exceeded time budget.")
+                raise ScheduleTimeoutError("The Fast Method ran out of time.")
 
             if index == len(sorted_sessions):
                 return True
@@ -250,7 +257,7 @@ class HeuristicBacktrackingOptimizer(BaseTimetableOptimizer):
             return False
 
         if not backtrack(0):
-            raise ScheduleInfeasibleError("Could not find a conflict-free schedule with heuristic backtracking.")
+            raise ScheduleInfeasibleError("The Fast Method could not find a timetable without clashes. Try the Best Quality (CP-SAT) method.")
 
         return [
             Assignment(session_id, room_id, slot_id)

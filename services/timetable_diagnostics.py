@@ -1,84 +1,68 @@
+"""Evidence-based diagnosis for a saved timetable.
+
+Two layers are provided:
+* ``analyze_timetable_bottlenecks`` examines the saved timetable for specific
+  improvement opportunities and constraint bottlenecks (fillable instructor
+  gaps and sessions with very few alternative periods). Room capacity is not
+  assessed as a soft quality criterion.
+* ``build_quality_diagnostics`` turns quality metric results into prioritized,
+  evidence-based findings with expected benefit and affected entities.
+"""
+
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import time
-from statistics import mean, pstdev
+from statistics import mean
 from typing import Any
 
+from services.timetable_snapshot import (
+    FRIDAY,
+    MAX_ATTENDANCE_DAYS,
+    MAX_DAILY_SESSIONS,
+    MIN_DAILY_COURSES,
+    SATURDAY,
+    day_name,
+    format_period,
+    load_timetable_snapshot,
+    room_resource_summary,
+    session_label,
+    session_period,
+)
 
-DAY_NAMES = {
-    1: "Monday",
-    2: "Tuesday",
-    3: "Wednesday",
-    4: "Thursday",
-    5: "Friday",
-    6: "Saturday",
-    7: "Sunday",
+QUALITY_FINDING_THRESHOLD = 95.0
+CRITICAL_SCORE_THRESHOLD = 50.0
+
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+BLOCKER_LABELS = {
+    "instructor_conflict": "Instructor clash",
+    "student_group_conflict": "Student group clash",
+    "group_daily_limit": "Student daily class limit",
+    "maximum_attendance_days": "Limit on days on campus",
+    "no_idle_gap_rule": "Student no-gap rule",
+    "minimum_daily_courses_rule": "Minimum daily courses rule",
+    "instructor_daily_limit": "Instructor daily class limit",
+    "room_unavailable": "No free room that fits",
+    "double_period_unavailable": "Needs two periods in a row",
+    "availability_restriction": "Day or two-period availability limit",
 }
-FRIDAY = 5
-SATURDAY = 6
-MAX_DAILY_SESSIONS = 4
-MIN_DAILY_COURSES = 3
-MAX_ATTENDANCE_DAYS = 5
-
-
-def _minutes(value: time | str | None) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        value = time.fromisoformat(value)
-    return value.hour * 60 + value.minute
-
-
-def _format_minutes(value: int) -> str:
-    minute_of_day = value % 1440
-    return f"{minute_of_day // 60:02d}:{minute_of_day % 60:02d}"
 
 
 def _overlaps(first: tuple[int, int], second: tuple[int, int]) -> bool:
     return first[0] < second[1] and second[0] < first[1]
 
 
-def _balance_score(counts: list[int]) -> float:
-    if len(counts) <= 1:
-        return 100.0
-    average = mean(counts)
-    if average <= 0:
-        return 100.0
-    return 100.0 / (1.0 + pstdev(counts) / average)
-
-
 def _room_fits(room: dict[str, Any], session: dict[str, Any]) -> bool:
-    room_type = room["room_type"]
-    activity_type = session["activity_type"]
+    activity = session.get("activity_type")
+    room_type = room.get("room_type")
+    if int(room.get("capacity") or 0) < int(session.get("student_count") or 0):
+        return False
     return (
-        int(room["capacity"] or 0) >= int(session["student_count"])
-        and (
-            room_type is None
-            or activity_type is None
-            or str(room_type).casefold() == str(activity_type).casefold()
-        )
+        room_type is None
+        or activity is None
+        or str(activity).casefold() == "section"
+        or str(room_type).casefold() == str(activity).casefold()
     )
-
-
-def _session_window(
-    session: dict[str, Any],
-    slot: dict[str, Any],
-    next_slot_by_id: dict[int, dict[str, Any]],
-) -> tuple[int, tuple[int, int]] | None:
-    start = _minutes(slot["start_time"])
-    end = _minutes(slot["end_time"])
-    if start is None or end is None:
-        return None
-    if session["is_biweekly"]:
-        following = next_slot_by_id.get(int(slot["id"]))
-        if following is None:
-            return None
-        following_end = _minutes(following["end_time"])
-        if following_end is None:
-            return None
-        end = following_end
-    return int(slot["day_of_week"]), (start, end)
 
 
 def _eligible_slot(
@@ -86,275 +70,118 @@ def _eligible_slot(
     slot: dict[str, Any],
     next_slot_by_id: dict[int, dict[str, Any]],
 ) -> bool:
-    day = int(slot["day_of_week"])
-    if session["is_biweekly"]:
-        return day in (FRIDAY, SATURDAY) and int(slot["id"]) in next_slot_by_id
-    if day == FRIDAY and not session["friday_available"]:
+    if session["is_seconded_offline"]:
+        return (
+            slot["day_of_week"] in (FRIDAY, SATURDAY)
+            and slot["id"] in next_slot_by_id
+        )
+    if slot["day_of_week"] == FRIDAY and not session["friday_available"]:
         return False
     return True
 
 
+def _candidate_window(
+    session: dict[str, Any],
+    slot: dict[str, Any],
+    next_slot_by_id: dict[int, dict[str, Any]],
+) -> tuple[list[int], int, int, int] | None:
+    """Return (occupied_slot_ids, start, end, teaching_minutes)."""
+    covered = [slot["id"]]
+    duration = slot["duration"]
+    end = slot["end"]
+    if session["is_seconded_offline"]:
+        following = next_slot_by_id.get(slot["id"])
+        if following is None:
+            return None
+        covered.append(following["id"])
+        duration += following["duration"]
+        end = following["end"]
+    return covered, slot["start"], end, duration
+
+
+def _instructor_idle_minutes(day_sessions: list[dict[str, Any]]) -> int:
+    if not day_sessions:
+        return 0
+    teaching = sum(item["duration"] for item in day_sessions)
+    span_start = min(item["window"][0] for item in day_sessions)
+    span_end = max(item["window"][1] for item in day_sessions)
+    return max(0, (span_end - span_start) - teaching)
+
+
 def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
-    """Find observable quality weaknesses and direct resource bottlenecks.
+    """Find actionable opportunities and structural bottlenecks.
 
-    This is a post-generation diagnostic. It does not alter the timetable or
-    prove global optimality. Candidate periods are checked for direct group,
-    instructor, and room conflicts; daily-shape rules are not re-solved here.
+    This post-generation diagnostic never changes the timetable. Alternative
+    periods are screened against direct conflicts and the modelled daily rules.
     """
-    rows = connection.execute(
-        """
-        SELECT ts.id, ts.offering_id, ts.academic_term_id,
-               ts.activity_type, ts.session_number, ts.room_id,
-               room.name, room.capacity, room.room_type,
-               ts.is_online, ts.time_slot_id,
-               slot.day_of_week, slot.start_time, slot.end_time,
-               ts.instructor_id, instructor.name,
-               COALESCE(instructor.friday_available, FALSE),
-               course.code,
-               student_group.academic_term_id,
-               academic_term.name,
-               student_group.group_number,
-               student_group.student_count
-        FROM timetable_sessions ts
-        JOIN course_offerings offering ON offering.id = ts.offering_id
-        JOIN courses course ON course.id = offering.course_id
-        JOIN time_slots slot ON slot.id = ts.time_slot_id
-        LEFT JOIN rooms room ON room.id = ts.room_id
-        LEFT JOIN instructors instructor ON instructor.id = ts.instructor_id
-        LEFT JOIN session_groups session_group
-            ON session_group.session_id = ts.id
-           AND session_group.time_slot_id = ts.time_slot_id
-        LEFT JOIN student_groups student_group
-            ON student_group.id = session_group.group_id
-        LEFT JOIN academic_terms academic_term
-            ON academic_term.id = student_group.academic_term_id
-        ORDER BY ts.id, student_group.id
-        """
-    ).fetchall()
+    snapshot = load_timetable_snapshot(connection, None)
+    session_list = [s for s in snapshot["sessions"] if not s["invalid_slot"]]
+    slots = snapshot["slots"]
+    slots_by_day = snapshot["slots_by_day"]
+    slot_index_by_day = snapshot["slot_index_by_day"]
+    next_slot_by_id = snapshot["next_slot_by_id"]
+    rooms = snapshot["rooms"]
+    room_by_id = {room["id"]: room for room in rooms}
+    cohort_labels = snapshot["cohort_labels"]
 
-    room_rows = connection.execute(
-        "SELECT id, name, capacity, room_type FROM rooms ORDER BY capacity, id"
-    ).fetchall()
-    slot_rows = connection.execute(
-        """
-        SELECT id, day_of_week, start_time, end_time
-        FROM time_slots
-        ORDER BY day_of_week, start_time
-        """
-    ).fetchall()
+    def group_label(group_key: tuple[int, int]) -> str:
+        return cohort_labels.get(group_key, f"Group {group_key[1]}")
 
-    rooms = [
-        {
-            "id": int(row[0]),
-            "name": str(row[1]),
-            "capacity": int(row[2]),
-            "room_type": row[3],
-        }
-        for row in room_rows
-    ]
-    slots = [
-        {
-            "id": int(row[0]),
-            "day_of_week": int(row[1]),
-            "start_time": row[2],
-            "end_time": row[3],
-        }
-        for row in slot_rows
-    ]
-    slots_by_day: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for slot in slots:
-        slots_by_day[slot["day_of_week"]].append(slot)
-    next_slot_by_id: dict[int, dict[str, Any]] = {}
-    for day_slots in slots_by_day.values():
-        for first, second in zip(day_slots, day_slots[1:]):
-            next_slot_by_id[first["id"]] = second
-    slot_index_by_day = {
-        day: {slot["id"]: index for index, slot in enumerate(day_slots)}
-        for day, day_slots in slots_by_day.items()
-    }
-    slot_minutes_by_id = {
-        slot["id"]: max(
-            0,
-            int(_minutes(slot["end_time"]) or 0)
-            - int(_minutes(slot["start_time"]) or 0),
-        )
-        for slot in slots
-    }
+    session_by_id = {session["session_id"]: session for session in session_list}
+    sessions_by_day: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for session in session_list:
+        sessions_by_day[session["day"]].append(session)
 
-    sessions: dict[int, dict[str, Any]] = {}
-    group_day_counts: dict[tuple[int, int], Counter[int]] = defaultdict(Counter)
+    group_day_sessions: dict[tuple[tuple[int, int], int], list[dict[str, Any]]] = defaultdict(list)
     group_days: dict[tuple[int, int], set[int]] = defaultdict(set)
-    group_labels: dict[tuple[int, int], str] = {}
-    instructor_day_counts: dict[int, Counter[int]] = defaultdict(Counter)
-    instructor_day_minutes: dict[int, Counter[int]] = defaultdict(Counter)
-    instructor_day_sessions: dict[int, dict[int, list[dict[str, Any]]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    instructor_names: dict[int, str] = {}
-    group_course_day_counts: dict[tuple[tuple[int, int], int], Counter[str]] = defaultdict(Counter)
     group_day_slot_ids: dict[tuple[tuple[int, int], int], set[int]] = defaultdict(set)
-    group_weekly_courses: dict[tuple[int, int], set[str]] = defaultdict(set)
+    group_weekly_courses: dict[tuple[int, int], set[int]] = defaultdict(set)
+    group_day_course_counts: dict[tuple[tuple[int, int], int], Counter[int]] = defaultdict(Counter)
+    instructor_day_sessions: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    instructor_day_counts: Counter[tuple[int, int]] = Counter()
+    instructor_days: dict[int, set[int]] = defaultdict(set)
+    room_intervals: dict[tuple[int, int], list[tuple[int, int, int]]] = defaultdict(list)
+    physical_days: set[int] = set()
 
-    for row in rows:
-        (
-            session_id, offering_id, term_id, activity_type, session_number,
-            room_id, room_name, room_capacity, room_type, is_online,
-            slot_id, day, start_time, end_time, instructor_id, instructor_name,
-            friday_available, course_code, group_term_id, group_term_name,
-            group_number, student_count,
-        ) = row
-        sid = int(session_id)
-        session = sessions.setdefault(
-            sid,
-            {
-                "session_id": sid,
-                "offering_id": int(offering_id),
-                "term_id": int(term_id),
-                "activity_type": str(activity_type).lower(),
-                "session_number": int(session_number),
-                "room_id": int(room_id) if room_id is not None else None,
-                "room_name": room_name,
-                "room_capacity": int(room_capacity) if room_capacity is not None else None,
-                "room_type": room_type,
-                "is_online": bool(is_online),
-                "slot_id": int(slot_id),
-                "day": int(day),
-                "start_time": start_time,
-                "end_time": end_time,
-                "instructor_id": int(instructor_id) if instructor_id is not None else None,
-                "instructor_name": instructor_name or "Unassigned instructor",
-                "friday_available": bool(friday_available),
-                "is_biweekly": (
-                    str(activity_type).upper() == "LECTURE"
-                    and not bool(is_online)
-                    and bool(friday_available)
-                ),
-                "course_code": str(course_code),
-                "student_count": 0,
-                "groups": set(),
-            },
-        )
-        if group_term_id is not None and group_number is not None:
-            logical_group = (int(group_term_id), int(group_number))
-            session["groups"].add(logical_group)
-            session["student_count"] += int(student_count or 0)
-            group_day_counts[logical_group][int(day)] += 1
-            group_days[logical_group].add(int(day))
-            group_labels[logical_group] = (
-                f"Group {int(group_number)} (term {group_term_name or 'Unknown term'})"
-            )
-
-    # Session occupancy windows are also used to explain blocked alternatives.
-    for session in sessions.values():
-        slot = next((item for item in slots if item["id"] == session["slot_id"]), None)
-        window = _session_window(session, slot, next_slot_by_id) if slot else None
-        session["window"] = window[1] if window else (
-            _minutes(session["start_time"]) or 0,
-            _minutes(session["end_time"]) or 0,
-        )
-        session["occupied_slot_ids"] = [session["slot_id"]]
-        if session["is_biweekly"] and session["slot_id"] in next_slot_by_id:
-            session["occupied_slot_ids"].append(
-                next_slot_by_id[session["slot_id"]]["id"]
-            )
-        session["teaching_minutes"] = sum(
-            slot_minutes_by_id.get(slot_id, 0)
-            for slot_id in session["occupied_slot_ids"]
-        )
+    for session in session_list:
+        sid = session["session_id"]
+        day = session["day"]
+        for group_key in session["groups"]:
+            group_day_sessions[(group_key, day)].append(session)
+            group_days[group_key].add(day)
+            group_day_slot_ids[(group_key, day)].update(session["covered_slot_ids"])
+            if session["course_id"] is not None:
+                group_weekly_courses[group_key].add(session["course_id"])
+                group_day_course_counts[(group_key, day)][session["course_id"]] += 1
         if session["instructor_id"] is not None:
-            instructor_id = session["instructor_id"]
-            instructor_day_counts[instructor_id][session["day"]] += 1
-            instructor_day_minutes[instructor_id][session["day"]] += session["teaching_minutes"]
-            instructor_day_sessions[instructor_id][session["day"]].append(session)
-            instructor_names[instructor_id] = session["instructor_name"]
-        for logical_group in session["groups"]:
-            group_course_day_counts[(logical_group, session["day"])][session["course_code"]] += 1
-            group_day_slot_ids[(logical_group, session["day"])].update(
-                session["occupied_slot_ids"]
-            )
-            group_weekly_courses[logical_group].add(session["course_code"])
-
-    session_list = list(sessions.values())
-    room_occupied_minutes: Counter[int] = Counter()
-    for session in session_list:
-        if not session["is_online"] and session["room_id"] is not None:
-            room_occupied_minutes[session["room_id"]] += session["teaching_minutes"]
-    available_minutes_per_room = sum(slot_minutes_by_id.values())
-    room_utilization_details = [
-        {
-            "room": room["name"],
-            "utilization_percent": round(
-                100.0 * room_occupied_minutes[room["id"]] / available_minutes_per_room,
-                1,
-            ) if available_minutes_per_room else 0.0,
-            "occupied_minutes": room_occupied_minutes[room["id"]],
-            "available_minutes": available_minutes_per_room,
-        }
-        for room in rooms
-    ]
-    overall_room_utilization = (
-        mean(item["utilization_percent"] for item in room_utilization_details)
-        if room_utilization_details
-        else None
-    )
-    room_low_use = []
-    smaller_room_opportunities = 0
-    smaller_room_blocked = 0
-    for session in session_list:
-        if session["is_online"] or not session["room_capacity"]:
-            continue
-        occupancy = session["student_count"] / session["room_capacity"]
-        if occupancy < 0.60:
-            same_time_window = (session["day"], session["window"])
-            smaller_compatible = [
-                room for room in rooms
-                if room["capacity"] < session["room_capacity"]
-                and _room_fits(room, session)
-            ]
-            smaller_free = []
-            for room in smaller_compatible:
-                occupied = any(
-                    other["session_id"] != session["session_id"]
-                    and other["room_id"] == room["id"]
-                    and other["day"] == same_time_window[0]
-                    and _overlaps(other["window"], same_time_window[1])
-                    for other in session_list
+            instructor_day_sessions[(session["instructor_id"], day)].append(session)
+            instructor_day_counts[(session["instructor_id"], day)] += 1
+            instructor_days[session["instructor_id"]].add(day)
+        if not session["online"]:
+            physical_days.add(day)
+            if session["room_id"] is not None:
+                room_intervals[(session["room_id"], day)].append(
+                    (session["start"], session["end"], sid)
                 )
-                if not occupied:
-                    smaller_free.append(room)
-            if smaller_free:
-                smaller_room_opportunities += 1
-                room_detail = (
-                    f"A smaller compatible room ({smaller_free[0]['name']}, "
-                    f"capacity {smaller_free[0]['capacity']}) is free at this period."
-                )
-            elif smaller_compatible:
-                smaller_room_blocked += 1
-                room_detail = "Smaller compatible rooms exist, but they are occupied during this period."
-            else:
-                room_detail = "No smaller compatible room exists in the current room inventory."
-            room_low_use.append(
-                {
-                    "session": session,
-                    "occupancy": occupancy * 100.0,
-                    "room_detail": room_detail,
-                }
-            )
-
-    # Count alternate periods that pass direct resource checks and the main
-    # group/instructor daily rules represented in the current CP-SAT model.
-    blocker_totals: Counter[str] = Counter()
-    constrained_sessions = []
-    total_alternatives = 0
 
     def slots_are_contiguous(group_slot_ids: set[int], day: int) -> bool:
         index_map = slot_index_by_day.get(day, {})
-        indices = sorted({index_map[slot_id] for slot_id in group_slot_ids if slot_id in index_map})
+        indices = sorted(
+            {index_map[slot_id] for slot_id in group_slot_ids if slot_id in index_map}
+        )
         return not indices or indices[-1] - indices[0] + 1 == len(indices)
 
+    blocker_totals: Counter[str] = Counter()
+    constrained_sessions: list[dict[str, Any]] = []
+    total_alternatives = 0
+    feasible_alternatives: dict[int, list[tuple[int, int, int, int, int]]] = defaultdict(list)
+
     for session in session_list:
+        sid = session["session_id"]
+        session_day = session["day"]
         eligible_candidates = [
-            slot for slot in slots
+            slot
+            for slot in slots
             if slot["id"] != session["slot_id"]
             and _eligible_slot(session, slot, next_slot_by_id)
         ]
@@ -364,116 +191,117 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
             blocked_for_session["availability_restriction"] += 1
 
         for candidate in eligible_candidates:
-            candidate_window = _session_window(session, candidate, next_slot_by_id)
-            if candidate_window is None:
+            candidate_info = _candidate_window(session, candidate, next_slot_by_id)
+            if candidate_info is None:
                 blocked_for_session["double_period_unavailable"] += 1
                 continue
-            candidate_day, candidate_interval = candidate_window
-            blockers = set()
-            same_day_move = candidate_day == session["day"]
+            candidate_covered, candidate_start, candidate_end, candidate_duration = candidate_info
+            candidate_slot_ids = list(candidate_covered)
+            candidate_interval = (candidate_start, candidate_end)
+            candidate_day = candidate["day_of_week"]
+            same_day_move = candidate_day == session_day
+            blockers: set[str] = set()
 
-            for other in session_list:
-                if other["session_id"] == session["session_id"] or other["day"] != candidate_day:
+            for other in sessions_by_day.get(candidate_day, []):
+                if other["session_id"] == sid:
                     continue
                 if not _overlaps(other["window"], candidate_interval):
                     continue
-                if session["instructor_id"] is not None and (
-                    other["instructor_id"] == session["instructor_id"]
+                if (
+                    session["instructor_id"] is not None
+                    and other["instructor_id"] == session["instructor_id"]
                 ):
                     blockers.add("instructor_conflict")
                 if session["groups"] & other["groups"]:
                     blockers.add("student_group_conflict")
 
-            # Check daily limits, attendance-day limits, no-gap rules, and the
-            # minimum-distinct-courses rule for each affected logical group.
-            candidate_slot_ids = [int(candidate["id"])]
-            if session["is_biweekly"]:
-                candidate_slot_ids.append(
-                    int(next_slot_by_id[int(candidate["id"])]["id"])
-                )
-
-            for logical_group in session["groups"]:
-                source_count = group_day_counts[logical_group][session["day"]]
-                target_count = group_day_counts[logical_group][candidate_day]
+            for group_key in session["groups"]:
+                source_sessions = group_day_sessions.get((group_key, session_day), [])
+                target_sessions = group_day_sessions.get((group_key, candidate_day), [])
+                source_count = len(source_sessions)
+                target_count = len(target_sessions)
                 target_count_after = target_count if same_day_move else target_count + 1
                 source_count_after = source_count if same_day_move else source_count - 1
 
                 if target_count_after > MAX_DAILY_SESSIONS:
-                    blockers.add("student_group_daily_limit")
+                    blockers.add("group_daily_limit")
 
-                days_after = len(group_days[logical_group])
+                days_after = len(group_days.get(group_key, set()))
                 if not same_day_move:
-                    if candidate_day not in group_days[logical_group]:
+                    if candidate_day not in group_days.get(group_key, set()):
                         days_after += 1
-                    if source_count == 1:
+                    if source_count_after <= 0:
                         days_after -= 1
                 if days_after > MAX_ATTENDANCE_DAYS:
                     blockers.add("maximum_attendance_days")
 
                 source_slots_after = set(
-                    group_day_slot_ids[(logical_group, session["day"])]
+                    group_day_slot_ids.get((group_key, session_day), set())
                 )
                 target_slots_after = set(
-                    group_day_slot_ids[(logical_group, candidate_day)]
+                    group_day_slot_ids.get((group_key, candidate_day), set())
                 )
                 if same_day_move:
-                    source_slots_after.difference_update(session["occupied_slot_ids"])
+                    source_slots_after.difference_update(session["covered_slot_ids"])
                     source_slots_after.update(candidate_slot_ids)
                     if not slots_are_contiguous(source_slots_after, candidate_day):
                         blockers.add("no_idle_gap_rule")
                 else:
-                    source_slots_after.difference_update(session["occupied_slot_ids"])
+                    source_slots_after.difference_update(session["covered_slot_ids"])
                     target_slots_after.update(candidate_slot_ids)
                     if source_count_after > 0 and not slots_are_contiguous(
-                        source_slots_after, session["day"]
+                        source_slots_after, session_day
                     ):
                         blockers.add("no_idle_gap_rule")
                     if not slots_are_contiguous(target_slots_after, candidate_day):
                         blockers.add("no_idle_gap_rule")
 
+                weekly_courses = group_weekly_courses.get(group_key, set())
                 if (
                     not same_day_move
-                    and session["day"] != FRIDAY
-                    and len(group_weekly_courses[logical_group]) >= MIN_DAILY_COURSES
+                    and session_day != FRIDAY
+                    and len(weekly_courses) >= MIN_DAILY_COURSES
                     and source_count_after > 0
+                    and session["course_id"] is not None
                 ):
                     source_courses_after = Counter(
-                        group_course_day_counts[(logical_group, session["day"])]
+                        group_day_course_counts.get((group_key, session_day), Counter())
                     )
-                    source_courses_after[session["course_code"]] -= 1
-                    if source_courses_after[session["course_code"]] <= 0:
-                        source_courses_after.pop(session["course_code"], None)
+                    source_courses_after[session["course_id"]] -= 1
+                    if source_courses_after[session["course_id"]] <= 0:
+                        source_courses_after.pop(session["course_id"], None)
                     if len(source_courses_after) < MIN_DAILY_COURSES:
                         blockers.add("minimum_daily_courses_rule")
 
                 if (
                     candidate_day != FRIDAY
-                    and len(group_weekly_courses[logical_group]) >= MIN_DAILY_COURSES
+                    and len(weekly_courses) >= MIN_DAILY_COURSES
+                    and session["course_id"] is not None
                 ):
                     target_courses_after = set(
-                        group_course_day_counts[(logical_group, candidate_day)]
+                        group_day_course_counts.get((group_key, candidate_day), Counter())
                     )
-                    target_courses_after.add(session["course_code"])
+                    target_courses_after.add(session["course_id"])
                     if target_count_after > 0 and len(target_courses_after) < MIN_DAILY_COURSES:
                         blockers.add("minimum_daily_courses_rule")
 
             instructor_id = session["instructor_id"]
             if instructor_id is not None and not same_day_move:
-                if instructor_day_counts[instructor_id][candidate_day] + 1 > MAX_DAILY_SESSIONS:
+                if instructor_day_counts[(instructor_id, candidate_day)] + 1 > MAX_DAILY_SESSIONS:
                     blockers.add("instructor_daily_limit")
 
-            if not session["is_online"]:
+            if not session["online"]:
                 compatible_rooms = [room for room in rooms if _room_fits(room, session)]
-                room_available = any(
-                    not any(
-                        other["session_id"] != session["session_id"]
-                        and other["room_id"] == room["id"]
-                        and other["day"] == candidate_day
-                        and _overlaps(other["window"], candidate_interval)
-                        for other in session_list
-                    )
-                    for room in compatible_rooms
-                )
+                room_available = False
+                for room in compatible_rooms:
+                    intervals = room_intervals.get((room["id"], candidate_day), [])
+                    if not any(
+                        other_id != sid
+                        and _overlaps((start, end), candidate_interval)
+                        for start, end, other_id in intervals
+                    ):
+                        room_available = True
+                        break
                 if not compatible_rooms or not room_available:
                     blockers.add("room_unavailable")
 
@@ -481,388 +309,462 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                 blocked_for_session.update(blockers)
             else:
                 alternatives += 1
+                feasible_alternatives[sid].append(
+                    (
+                        candidate["id"],
+                        candidate_day,
+                        candidate_start,
+                        candidate_end,
+                        candidate_duration,
+                    )
+                )
 
         total_alternatives += alternatives
         if alternatives <= 1:
             blocker_totals.update(blocked_for_session)
             constrained_sessions.append(
                 {
-                    "session": (
-                        f"{session['course_code']} {session['activity_type'].title()} "
-                        f"#{session['session_number']}"
-                    ),
-                    "day": DAY_NAMES.get(session["day"], str(session["day"])),
-                    "period": (
-                        f"{_format_minutes(session['window'][0])}-"
-                        f"{_format_minutes(session['window'][1])}"
-                    ),
-                    "groups": sorted(
-                        group_labels[group] for group in session["groups"]
-                    ),
+                    "session": session_label(session),
+                    "course": session["course_code"],
+                    "activity": session["activity_type"].title(),
+                    "session_number": session["session_number"],
+                    "day": day_name(session_day),
+                    "period": session_period(session),
+                    "groups": sorted(group_label(group) for group in session["groups"]),
                     "instructor": session["instructor_name"],
                     "room": session["room_name"] or "Unassigned room",
                     "alternatives": alternatives,
                     "eligible_periods_checked": len(eligible_candidates),
                     "main_blockers": [
-                        {"key": key, "count": count}
+                        {
+                            "key": key,
+                            "label": BLOCKER_LABELS.get(key, key.replace("_", " ").title()),
+                            "count": count,
+                        }
                         for key, count in blocked_for_session.most_common(4)
                     ],
                 }
             )
 
     findings: list[dict[str, Any]] = []
-    if room_low_use:
-        average_occupancy = mean(item["occupancy"] for item in room_low_use)
-        findings.append(
-            {
-                "key": "room_capacity_mismatch",
-                "related_metric": "room_capacity_fit",
-                "category": "Room allocation",
-                "severity": "high" if average_occupancy < 40 else "medium",
-                "title": f"{len(room_low_use)} sessions use less than 60% of room capacity",
-                "evidence": (
-                    f"Average occupancy among these sessions is {average_occupancy:.1f}%. "
-                    f"Smaller compatible rooms are free for {smaller_room_opportunities} "
-                    f"session(s); smaller rooms are occupied for {smaller_room_blocked}."
-                ),
-                "cause": (
-                    "The generated assignment uses a larger room even though a smaller "
-                    "compatible room is free at the same period. This shows that room-size "
-                    "efficiency was not achieved for this session; the exact reason depends "
-                    "on the selected scheduling algorithm."
-                ),
-                "recommendation": (
-                    "Review the listed room assignments. Prioritize sessions with a "
-                    "smaller compatible room available at the same period."
-                ),
-                "affected": [
-                    {
-                        "session": (
-                            f"{item['session']['course_code']} "
-                            f"{item['session']['activity_type'].title()} "
-                            f"#{item['session']['session_number']}"
-                        ),
-                        "room": item["session"]["room_name"] or "Unassigned room",
-                        "room_capacity": item["session"]["room_capacity"],
-                        "occupancy": round(item["occupancy"], 1),
-                        "actual_students": item["session"]["student_count"],
-                        "detail": item["room_detail"],
-                    }
-                    for item in sorted(room_low_use, key=lambda item: item["occupancy"])
-                ],
-            }
-        )
-    if overall_room_utilization is not None and overall_room_utilization < 100:
-        findings.append(
-            {
-                "key": "room_time_utilization",
-                "related_metric": "room_time_utilization",
-                "category": "Room utilization",
-                "severity": "high" if overall_room_utilization < 20
-                else "medium" if overall_room_utilization < 50
-                else "low",
-                "title": (
-                    f"Defined room-time utilization is "
-                    f"{overall_room_utilization:.1f}%"
-                ),
-                "evidence": (
-                    "Per-room figures compare assigned physical teaching minutes with "
-                    "all defined time-slot minutes for that room."
-                ),
-                "cause": (
-                    "The score is lowered by unused room periods across the defined "
-                    "timetable window; it does not mean each room is individually faulty."
-                ),
-                "recommendation": (
-                    "Review the listed rooms with the lowest use. Consolidate assignments "
-                    "only where course, capacity, room-type, group, and instructor rules allow."
-                ),
-                "affected": sorted(
-                    room_utilization_details,
-                    key=lambda item: (item["utilization_percent"], item["room"]),
-                ),
-            }
-        )
+    resource_summary = room_resource_summary(snapshot)
 
-    low_student_groups = []
-    student_scores = []
-    for group_key, counts in group_day_counts.items():
-        score = _balance_score(list(counts.values()))
-        student_scores.append(score)
-        if score < 80:
-            low_student_groups.append(
-                {
-                    "group": group_labels[group_key],
-                    "score": round(score, 1),
-                    "distribution": [
-                        {"day": DAY_NAMES.get(day, str(day)), "sessions": count}
-                        for day, count in sorted(counts.items())
-                    ],
-                }
+    # ------------------------------------------------------------------
+    # Avoidable resource fragmentation: recommend a room move only when it
+    # releases a single-session room without hurting students, instructors,
+    # hard constraints, or room-type suitability.
+    # ------------------------------------------------------------------
+    room_session_counts: Counter[int] = Counter()
+    used_room_ids: set[int] = set()
+    for session in session_list:
+        if not session["online"] and session["room_id"] is not None:
+            room_session_counts[session["room_id"]] += 1
+            used_room_ids.add(session["room_id"])
+    utilization_info = resource_summary.get("room_time_utilization") or {}
+    rooms_used_before = len(used_room_ids)
+    rooms_used_current = rooms_used_before
+    active_day_minutes = int(utilization_info.get("active_day_defined_minutes") or 0)
+    occupied_minutes = int(utilization_info.get("occupied_room_minutes") or 0)
+    total_rooms = len(rooms)
+    fragmentation: list[dict[str, Any]] = []
+    if (
+        utilization_info.get("available")
+        and rooms_used_before > 1
+        and active_day_minutes > 0
+    ):
+        # Screen moves in a deterministic sequence and update room use after
+        # each accepted move. This prevents cyclic swaps where two moves are
+        # individually attractive but cancel each other when both are applied.
+        for session in sorted(
+            session_list, key=lambda item: (item["room_id"] or 0, item["session_id"])
+        ):
+            activity = str(session.get("activity_type") or "").casefold()
+            if (
+                session["online"]
+                or session["room_id"] is None
+                or session["invalid_slot"]
+                or activity not in ("lecture", "section", "lab")
+            ):
+                continue
+            source_room_id = session["room_id"]
+            if room_session_counts[source_room_id] != 1:
+                continue
+            if rooms_used_current <= 1:
+                break
+            source_room = room_by_id.get(source_room_id)
+            if source_room is None or not source_room.get("room_type"):
+                continue
+            current_preferred = (
+                str(source_room["room_type"]).casefold() == activity
             )
-    if low_student_groups:
-        findings.append(
-            {
-                "key": "student_workload_concentration",
-                "category": "Student workload",
-                "severity": "high" if min(item["score"] for item in low_student_groups) < 60 else "medium",
-                "title": f"{len(low_student_groups)} student group(s) have uneven daily workloads",
-                "evidence": (
-                    "The affected groups have sessions concentrated on some attended "
-                    "days rather than distributed evenly."
-                ),
-                "cause": (
-                    "Their course sessions compete for a limited set of periods. "
-                    "Instructor availability, shared student-group conflicts, and room "
-                    "availability can reduce the number of usable alternatives."
-                ),
-                "recommendation": (
-                    "Inspect the affected groups and their constrained sessions before "
-                    "trying to redistribute their weekly workload."
-                ),
-                "affected": sorted(low_student_groups, key=lambda item: item["score"]),
-            }
-        )
-
-    low_instructors = []
-    for instructor_id, minutes_by_day in instructor_day_minutes.items():
-        score = _balance_score(list(minutes_by_day.values()))
-        if score < 100:
-            low_instructors.append(
-                {
-                    "instructor": instructor_names.get(instructor_id, f"Instructor {instructor_id}"),
-                    "score": round(score, 1),
-                    "distribution": [
-                        {"day": DAY_NAMES.get(day, str(day)), "teaching_minutes": minutes}
-                        for day, minutes in sorted(minutes_by_day.items())
-                    ],
-                }
-            )
-    if low_instructors:
-        findings.append(
-            {
-                "key": "instructor_workload_concentration",
-                "related_metric": "instructor_daily_workload_balance",
-                "category": "Instructor workload",
-                "severity": "high" if min(item["score"] for item in low_instructors) < 60 else "medium" if min(item["score"] for item in low_instructors) < 80 else "low",
-                "title": f"{len(low_instructors)} instructor(s) have uneven daily workloads",
-                "evidence": (
-                    "The affected instructors have teaching minutes concentrated on "
-                    "some active days rather than evenly distributed across those days."
-                ),
-                "cause": (
-                    "Instructor availability and conflicts with other scheduled sessions "
-                    "can restrict the periods into which their sessions may move."
-                ),
-                "recommendation": (
-                    "Review the instructor's available days and the alternative periods "
-                    "for their affected sessions."
-                ),
-                "affected": sorted(low_instructors, key=lambda item: item["score"]),
-            }
-        )
-
-    low_compactness_instructors = []
-    for instructor_id, daily_sessions in instructor_day_sessions.items():
-        daily_scores = []
-        affected_days = []
-        for day, day_sessions in daily_sessions.items():
-            teaching_minutes = sum(
-                session["teaching_minutes"] for session in day_sessions
-            )
-            span_start = min(session["window"][0] for session in day_sessions)
-            span_end = max(session["window"][1] for session in day_sessions)
-            span = span_end - span_start
-            score = 100.0 if span <= 0 else min(100.0, 100.0 * teaching_minutes / span)
-            daily_scores.append(score)
-            if score < 100:
-                affected_days.append(
-                    {
-                        "day": DAY_NAMES.get(day, str(day)),
-                        "compactness_score": round(score, 1),
-                        "idle_gap_minutes": max(0, span - teaching_minutes),
-                        "sessions": [
-                            {
-                                "course": session["course_code"],
-                                "activity": session["activity_type"].title(),
-                                "number": session["session_number"],
-                                "period": (
-                                    f"{_format_minutes(session['window'][0])}-"
-                                    f"{_format_minutes(session['window'][1])}"
-                                ),
-                            }
-                            for session in sorted(
-                                day_sessions, key=lambda item: item["window"][0]
-                            )
-                        ],
-                    }
+            candidates: list[tuple[int, int, dict[str, Any], bool]] = []
+            for target_room in rooms:
+                if target_room["id"] == source_room_id:
+                    continue
+                if room_session_counts[target_room["id"]] <= 0:
+                    continue
+                if not target_room.get("room_type"):
+                    continue
+                if not _room_fits(target_room, session):
+                    continue
+                target_preferred = (
+                    str(target_room["room_type"]).casefold() == activity
                 )
-        instructor_score = mean(daily_scores) if daily_scores else 100.0
-        if instructor_score < 100:
-            low_compactness_instructors.append(
+                # Never lower room-type suitability just to raise utilization.
+                if target_preferred < current_preferred:
+                    continue
+                intervals = room_intervals.get((target_room["id"], session["day"]), [])
+                if any(
+                    other_id != session["session_id"]
+                    and _overlaps((start, end), session["window"])
+                    for start, end, other_id in intervals
+                ):
+                    continue
+                candidates.append(
+                    (0 if target_preferred else 1, target_room["id"], target_room, target_preferred)
+                )
+            if not candidates:
+                continue
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            _, _, target_room, target_preferred = candidates[0]
+            rooms_used_after_move = rooms_used_current - 1
+            available_before = rooms_used_current * active_day_minutes
+            available_after = rooms_used_after_move * active_day_minutes
+            utilization_before = 100.0 * occupied_minutes / available_before
+            utilization_after = 100.0 * occupied_minutes / available_after
+            coverage_before = (
+                100.0 * rooms_used_current / total_rooms if total_rooms else 0.0
+            )
+            coverage_after = (
+                100.0 * rooms_used_after_move / total_rooms if total_rooms else 0.0
+            )
+            fragmentation.append(
                 {
-                    "instructor": instructor_names.get(
-                        instructor_id, f"Instructor {instructor_id}"
+                    "session": session_label(session),
+                    "course": session["course_code"],
+                    "activity": session["activity_type"].title(),
+                    "day": day_name(session["day"]),
+                    "period": session_period(session),
+                    "groups": sorted(group_label(group) for group in session["groups"]),
+                    "instructor": session["instructor_name"],
+                    "from_room": source_room["name"],
+                    "from_room_type": source_room["room_type"],
+                    "to_room": target_room["name"],
+                    "to_room_type": target_room["room_type"],
+                    "students_unchanged": True,
+                    "instructors_unchanged": True,
+                    "room_type_suitability_effect": (
+                        "improved"
+                        if target_preferred and not current_preferred
+                        else "unchanged"
                     ),
-                    "score": round(instructor_score, 1),
-                    "affected_days": affected_days,
+                    "hard_constraints_screened": [
+                        "Target room is free at the same day and period.",
+                        "Target room capacity fits the session.",
+                        "Target room type satisfies the hard activity rule.",
+                        "Day, period, instructor, and student groups stay the same.",
+                    ],
+                    "rooms_used_before": rooms_used_current,
+                    "rooms_used_after": rooms_used_after_move,
+                    "room_coverage_before_percent": round(coverage_before, 1),
+                    "room_coverage_after_percent": round(coverage_after, 1),
+                    "utilization_before_percent": round(utilization_before, 1),
+                    "utilization_after_percent": round(utilization_after, 1),
+                    "utilization_gain_percentage_points": round(
+                        utilization_after - utilization_before, 1
+                    ),
+                    "duration_minutes": session["duration"],
                 }
             )
-    if low_compactness_instructors:
+            room_session_counts[source_room_id] = 0
+            room_session_counts[target_room["id"]] += 1
+            room_intervals[(target_room["id"], session["day"])].append(
+                (session["start"], session["end"], session["session_id"])
+            )
+            rooms_used_current = rooms_used_after_move
+    if fragmentation:
+        rooms_used_after = rooms_used_current
+        available_after = rooms_used_after * active_day_minutes
+        utilization_after_all = 100.0 * occupied_minutes / available_after
+        utilization_before = float(utilization_info.get("utilization_percent") or 0.0)
+        gain_all = max(0.0, utilization_after_all - utilization_before)
         findings.append(
             {
-                "key": "instructor_schedule_compactness",
-                "related_metric": "instructor_schedule_compactness",
-                "category": "Instructor schedule",
-                "severity": "high" if min(
-                    item["score"] for item in low_compactness_instructors
-                ) < 50 else "medium" if min(
-                    item["score"] for item in low_compactness_instructors
-                ) < 70 else "low",
+                "key": "avoidable_resource_fragmentation",
+                "type": "opportunity",
+                "perspective": "university",
+                "related_metric": None,
+                "category": "Room use",
+                "severity": "low",
+                "priority_score": float(len(fragmentation)),
                 "title": (
-                    f"{len(low_compactness_instructors)} instructor(s) have "
-                    "idle gaps between daily sessions"
+                    f"{len(fragmentation)} room(s) used by one class can be freed "
+                    "without changing student or instructor timetables"
+                ),
+                "what_is_wrong": (
+                    "Optional room cleanup, not a quality issue: "
+                    "some rooms host only one class while another matching "
+                    "room is already in use and free on the same day and period."
                 ),
                 "evidence": (
-                    "Daily compactness is teaching time divided by the span from the "
-                    "first session to the last session, matching the quality metric."
+                    f"The timetable uses {rooms_used_before} of {total_rooms} rooms "
+                    f"and room usage is "
+                    f"{float(utilization_info.get('utilization_percent') or 0.0):.1f}% "
+                    "(not scored). "
+                    f"{len(fragmentation)} listed class(es) can move to a room that is "
+                    "already in use on the same day and period, with enough seats, "
+                    "the right room type, and no drop in room type match. "
+                    "Student and instructor timetables do not change."
                 ),
-                "cause": (
-                    "Sessions on the listed days are separated by unused periods. "
-                    "Shared group, instructor, and room constraints can limit how "
-                    "closely they can be placed."
+                "where": "See the affected classes, current rooms, and suggested rooms below.",
+                "who_affected": (
+                    "No student or instructor timetable changes. Only the room "
+                    "changes for the listed classes. University "
+                    f"operations can free {len(fragmentation)} room(s) from "
+                    "active use."
+                ),
+                "why_it_happens": (
+                    "A class uses a room that no other class uses, while a matching "
+                    "room that is already in use is free at that period."
                 ),
                 "recommendation": (
-                    "Review each listed instructor-day and, where constraints permit, "
-                    "move sessions into the idle periods shown between their classes."
+                    "Review the listed room moves for the same period in the given order "
+                    "in the timetable editor. Confirm each room is free in practice; "
+                    "room calendars are not stored. Do not apply a move if it would "
+                    "lower room type match or clash with another change."
                 ),
-                "affected": sorted(
-                    low_compactness_instructors, key=lambda item: item["score"]
+                "expected_benefit": (
+                    f"Can free up to {len(fragmentation)} room(s) from the rooms in use "
+                    f"and raise room usage from "
+                    f"{utilization_before:.1f}% to about {utilization_after_all:.1f}% "
+                    f"(+{gain_all:.1f} percentage points) if all listed moves are "
+                    "applied. It does not change the quality score, because rooms used "
+                    "and room usage are not scored. Moves are checked in order. "
+                    "Check again after each change."
                 ),
+                "affected": fragmentation,
+                "affected_count": len(fragmentation),
             }
         )
 
-    defined_days = len(slots_by_day)
-    if defined_days > 1:
-        instructors_with_extra_days = []
-        for instructor_id, counts in instructor_day_counts.items():
-            active_days = len(counts)
-            score = 100.0 * (defined_days - active_days) / (defined_days - 1)
-            if active_days > 5:
-                instructors_with_extra_days.append(
-                    {
-                        "instructor": instructor_names.get(
-                            instructor_id, f"Instructor {instructor_id}"
-                        ),
-                        "score": round(score, 1),
-                        "active_days": active_days,
-                        "teaching_days": [
-                            DAY_NAMES.get(day, str(day))
-                            for day in sorted(counts)
-                        ],
-                    }
-                )
-        if instructors_with_extra_days:
-            findings.append(
-                {
-                    "key": "instructor_teaching_day_distribution",
-                    "related_metric": "instructor_teaching_day_distribution",
-                    "category": "Instructor attendance",
-                    "severity": "medium" if min(
-                        item["score"] for item in instructors_with_extra_days
-                    ) < 70 else "low",
-                    "title": (
-                        f"{len(instructors_with_extra_days)} instructor(s) teach "
-                        "on more than five days"
-                    ),
-                    "evidence": (
-                        "Only instructors assigned sessions on more than five distinct "
-                        "teaching days are included."
-                    ),
-                    "cause": (
-                        "The listed instructors' assigned sessions are spread across "
-                        "multiple days in the current timetable."
-                    ),
-                    "recommendation": (
-                        "Where availability and group constraints permit, consolidate "
-                        "each instructor's sessions onto fewer teaching days."
-                    ),
-                    "affected": sorted(
-                        instructors_with_extra_days,
-                        key=lambda item: (item["score"], item["instructor"]),
-                    ),
-                }
-            )
-
-    high_attendance_groups = [
-        {
-            "group": group_labels[group_key],
-            "days": len(days),
-            "attendance_days": [DAY_NAMES.get(day, str(day)) for day in sorted(days)],
+    # ------------------------------------------------------------------
+    # Instructor gap opportunity: a conflict-free move fills an idle gap.
+    # ------------------------------------------------------------------
+    gap_opportunities: list[dict[str, Any]] = []
+    for (instructor_id, day), day_sessions in instructor_day_sessions.items():
+        if len(day_sessions) < 2:
+            continue
+        occupied_slot_ids: set[int] = set()
+        for session in day_sessions:
+            occupied_slot_ids.update(session["covered_slot_ids"])
+        index_map = slot_index_by_day.get(day, {})
+        indices = sorted(
+            {index_map[slot_id] for slot_id in occupied_slot_ids if slot_id in index_map}
+        )
+        if not indices:
+            continue
+        missing_indices = sorted(set(range(indices[0], indices[-1] + 1)) - set(indices))
+        if not missing_indices:
+            continue
+        missing_slot_ids = {
+            slots_by_day[day][index]["id"]
+            for index in missing_indices
+            if index < len(slots_by_day.get(day, []))
         }
-        for group_key, days in group_days.items()
-        if len(days) >= 4
-    ]
-    if high_attendance_groups:
+        missing_periods = [
+            format_period(slot["start"], slot["end"])
+            for slot in slots_by_day.get(day, [])
+            if slot["id"] in missing_slot_ids
+        ]
+        old_target_idle = _instructor_idle_minutes(day_sessions)
+        old_source_idle_by_day = {
+            other_day: _instructor_idle_minutes(other_sessions)
+            for (other_instructor, other_day), other_sessions in instructor_day_sessions.items()
+            if other_instructor == instructor_id and other_day != day
+        }
+        movable: list[dict[str, Any]] = []
+        for (other_instructor, other_day), other_sessions in instructor_day_sessions.items():
+            if other_instructor != instructor_id or other_day == day:
+                continue
+            for session in other_sessions:
+                for (
+                    candidate_slot_id,
+                    candidate_day,
+                    candidate_start,
+                    candidate_end,
+                    candidate_duration,
+                ) in feasible_alternatives.get(session["session_id"], []):
+                    if candidate_day != day or candidate_slot_id not in missing_slot_ids:
+                        continue
+                    source_without = [
+                        item
+                        for item in other_sessions
+                        if item["session_id"] != session["session_id"]
+                    ]
+                    new_source_idle = _instructor_idle_minutes(source_without)
+                    target_with = [
+                        *day_sessions,
+                        {
+                            "window": (candidate_start, candidate_end),
+                            "duration": candidate_duration,
+                        },
+                    ]
+                    new_target_idle = _instructor_idle_minutes(target_with)
+                    old_source_idle = old_source_idle_by_day.get(other_day, 0)
+                    net_change = (
+                        (new_source_idle - old_source_idle)
+                        + (new_target_idle - old_target_idle)
+                    )
+                    if net_change >= 0:
+                        continue
+                    movable.append(
+                        {
+                            "session": session_label(session),
+                            "from_day": day_name(session["day"]),
+                            "from_period": session_period(session),
+                            "to_day": day_name(candidate_day),
+                            "to_period": format_period(candidate_start, candidate_end),
+                            "idle_minutes_reduced": -net_change,
+                        }
+                    )
+        if not movable:
+            continue
+        movable.sort(key=lambda item: (-item["idle_minutes_reduced"], item["session"]))
+        instructor = day_sessions[0]["instructor_name"]
+        gap_opportunities.append(
+            {
+                "instructor": instructor,
+                "day": day_name(day),
+                "idle_gap_minutes": old_target_idle,
+                "idle_periods": missing_periods,
+                "movable_sessions": movable[:5],
+                "movable_session_count": len(movable),
+                "best_idle_minutes_reduced": movable[0]["idle_minutes_reduced"],
+            }
+        )
+    if gap_opportunities:
+        gap_opportunities.sort(
+            key=lambda item: (-item["best_idle_minutes_reduced"], item["instructor"])
+        )
+        total_fillable = sum(item["best_idle_minutes_reduced"] for item in gap_opportunities)
         findings.append(
             {
-                "key": "attendance_spread",
-                "category": "Attendance efficiency",
-                "severity": "high" if any(item["days"] >= 5 for item in high_attendance_groups) else "medium",
-                "title": f"{len(high_attendance_groups)} group(s) attend on four or more days",
-                "evidence": (
-                    "These groups use at least four distinct teaching days, which leaves "
-                    "less room to consolidate their weekly sessions."
+                "key": "instructor_gap_opportunity",
+                "type": "opportunity",
+                "perspective": "instructors",
+                "related_metric": "instructor_schedule_compactness",
+                "category": "Instructor timetable",
+                "severity": "medium",
+                "priority_score": round(total_fillable / 60.0, 1),
+                "title": (
+                    f"{len(gap_opportunities)} instructor day gap(s) can be reduced "
+                    "by moves with no clashes"
                 ),
-                "cause": (
-                    "The weekly sessions must fit around shared group conflicts, "
-                    "instructor availability, room availability, and the solver's daily "
-                    "scheduling rules."
+                "what_is_wrong": (
+                    "These instructor days have free periods between the first and "
+                    "last class. At least one class on another day of the same "
+                    "instructor has a checked option inside a gap."
+                ),
+                "evidence": (
+                    f"{len(gap_opportunities)} instructor day(s) have free gaps and "
+                    "at least one checked class move that reduces total free time. "
+                    "The best single move in each gap reduces free time by the amount shown."
+                ),
+                "where": "See the affected instructor days, gaps, and candidate classes.",
+                "who_affected": "The listed instructors and their students.",
+                "why_it_happens": (
+                    "Classes that could sit closer together have free "
+                    "periods between them. The builder could not close the gap "
+                    "without giving up other quality goals or breaking required rules."
                 ),
                 "recommendation": (
-                    "Check whether sessions on lightly loaded days can be moved to days "
-                    "where the group already attends, without creating new conflicts."
+                    "Review the listed moves one at a time and apply them in the "
+                    "timetable editor. Each move was checked for clashes and "
+                    "student group daily rules, but the full builder is still the "
+                    "final check."
                 ),
-                "affected": sorted(high_attendance_groups, key=lambda item: (-item["days"], item["group"])),
+                "expected_benefit": (
+                    f"The listed best single moves could reduce instructor free time by "
+                    f"up to {total_fillable} minutes per week in total. Moves can affect "
+                    "each other, so check again after each change."
+                ),
+                "affected": gap_opportunities,
+                "affected_count": len(gap_opportunities),
             }
         )
 
+    # ------------------------------------------------------------------
+    # Sudden/deep constraint check: sessions with very few alternatives.
+    # ------------------------------------------------------------------
     if constrained_sessions:
+        constrained_sessions.sort(
+            key=lambda item: (item["alternatives"], item["eligible_periods_checked"], item["session"])
+        )
+        top_blockers = ", ".join(
+            f"{BLOCKER_LABELS.get(key, key.replace('_', ' ').title())} ({count})"
+            for key, count in blocker_totals.most_common(4)
+        )
         findings.append(
             {
                 "key": "low_scheduling_flexibility",
-                "category": "Scheduling flexibility",
-                "severity": "high" if len(constrained_sessions) >= max(2, len(session_list) * 0.2) else "medium",
-                "title": f"{len(constrained_sessions)} session(s) have at most one direct alternative period",
-                "evidence": (
-                    "Alternative periods were checked against student-group, instructor, room, "
-                    "and selected daily-rule constraints. Sessions with few alternatives are "
-                    "less flexible and can restrict improvements elsewhere."
+                "type": "suspected_constraint",
+                "perspective": "university",
+                "related_metric": None,
+                "category": "Freedom to move classes",
+                "severity": (
+                    "high"
+                    if len(constrained_sessions) >= max(2, len(session_list) * 0.2)
+                    else "medium"
                 ),
-                "cause": (
-                    "The most frequent blockers in these checks are "
-                    + (
-                        ", ".join(
-                            f"{key.replace('_', ' ')} ({count})"
-                            for key, count in blocker_totals.most_common(3)
-                        )
-                        if blocker_totals
-                        else "limited eligible time slots"
-                    )
-                    + "."
+                "priority_score": round(
+                    100.0 * len(constrained_sessions) / max(1, len(session_list)), 1
+                ),
+                "title": (
+                    f"{len(constrained_sessions)} class(es) have at most one other period "
+                    "that passes the checks"
+                ),
+                "what_is_wrong": (
+                    "These classes have zero or one other period that passes the "
+                    "room and daily rule checks. They are hard to move without "
+                    "breaking another class or rule."
+                ),
+                "evidence": (
+                    f"Checked every other valid period for each class. "
+                    f"{len(constrained_sessions)} of {len(session_list)} classes have "
+                    f"at most one other valid period; average other periods per "
+                    f"class is {total_alternatives / len(session_list):.2f}. "
+                    f"Most common limits: {top_blockers or 'few valid periods'}."
+                ),
+                "where": "See the affected classes, groups, instructors, and limits.",
+                "who_affected": (
+                    "The listed classes, their student groups, instructors, and rooms."
+                ),
+                "why_it_happens": (
+                    "Other periods are blocked by the listed rules. These "
+                    "are observed limits, not proof that one rule alone is "
+                    "the cause. Some options fail several rules at once."
                 ),
                 "recommendation": (
-                    "Prioritize these sessions during manual review. A candidate period "
-                    "must still be revalidated against all daily group rules before moving."
+                    "Use this list as your priority list for manual review. To give "
+                    "classes more options, loosen a fixed limit (for example add suitable "
+                    "rooms or periods) or review a required rule with the academic office. "
+                    "The full builder must check any move."
+                ),
+                "expected_benefit": (
+                    "Shows where quality gains are blocked by fixed limits. "
+                    "More freedom to move classes does not directly change a score, but "
+                    "it can unlock other quality gains."
                 ),
                 "affected": constrained_sessions,
+                "affected_count": len(constrained_sessions),
             }
         )
 
     findings.sort(
         key=lambda item: (
-            {"high": 0, "medium": 1, "low": 2}.get(item["severity"], 3),
-            item["category"],
+            SEVERITY_ORDER.get(item.get("severity", "info"), 5),
+            -float(item.get("priority_score") or 0.0),
+            item.get("title", ""),
         )
     )
 
@@ -870,131 +772,161 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
         "available": True,
         "finding_count": len(findings),
         "findings": findings,
+        "resource_indicators": resource_summary,
         "flexibility": {
             "total_sessions": len(session_list),
             "constrained_sessions": len(constrained_sessions),
-            "average_direct_alternatives": round(
-                total_alternatives / len(session_list), 2
-            ) if session_list else 0,
+            "average_direct_alternatives": (
+                round(total_alternatives / len(session_list), 2)
+                if session_list
+                else 0
+            ),
             "blocker_counts": [
-                {"key": key, "label": key.replace("_", " ").title(), "count": count}
+                {
+                    "key": key,
+                    "label": BLOCKER_LABELS.get(key, key.replace("_", " ").title()),
+                    "count": count,
+                }
                 for key, count in blocker_totals.most_common()
             ],
         },
         "limitations": [
-            "This analysis identifies observable bottlenecks; it does not prove that the current timetable is globally optimal or calculate a mathematically guaranteed best-possible score.",
-            "Alternative periods are screened for direct room, instructor, and student-group conflicts, plus the modeled daily session limits, attendance-day limit, no-gap rule, and minimum-course rule. This remains a diagnostic approximation; a proposed move must still be checked by the full scheduler.",
-            "Some cause descriptions are likely explanations based on the observed schedule, not proof that a single restriction is the only cause.",
+            "This check finds visible ideas and limits. It does not prove that a move passes every daily rule or that no better timetable exists.",
+            "Other periods are checked for room, instructor, and student group clashes, plus the daily class limits, the limit on days on campus, the no-gap rule, and the minimum course rule. The full builder must still check any move.",
+            "Gap-filling moves and room moves are compared one at a time. Moves can affect each other. Check again after each manual change.",
+            "Rooms used and room usage are for information only, not scored. A room move is suggested only when a move in the same period frees a room used by one class, keeps student and instructor timetables the same, passes the rule check, and does not lower room type match.",
+            "Room capacity is a required rule only. It is not scored and is not suggested as a quality gain.",
+            "The reasons given are likely explanations based on the saved timetable, not proof of one single cause.",
         ],
     }
-
-
-# ---------------------------------------------------------------------------
-# Quality Assessment integration
-# ---------------------------------------------------------------------------
-
-CRITICAL_SCORE_THRESHOLD = 50.0
 
 
 def build_quality_diagnostics(
     components: list[dict[str, Any]],
     stakeholder_weights: dict[str, int] | None = None,
     overall_score_valid: bool = True,
+    metric_details: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build prioritized improvement guidance for assessed quality components.
-
-    This complements (and does not replace) analyze_timetable_bottlenecks().
-    The existing detailed bottleneck analysis remains available unchanged.
-    """
+    """Build prioritized, evidence-based findings for quality components."""
     stakeholder_weights = stakeholder_weights or {
-        "students": 33,
-        "instructors": 33,
-        "university": 34,
+        "students": 35,
+        "instructors": 30,
+        "university": 35,
     }
-    component_counts = Counter(
-        str(component.get("category", ""))
-        for component in components
-        if component.get("status") == "complete"
-        and component.get("score") is not None
-    )
-    recommendations = {
-        "course_distribution": (
-            "Repeated meetings of some courses are unevenly spaced during the week.",
-            "Distribute repeated meetings more evenly across the weekly timetable, while preserving hard constraints.",
-        ),
-        "instructor_daily_workload_balance": (
-            "Some instructors have uneven teaching workloads across their active days.",
-            "Redistribute teaching minutes more evenly across each instructor's active teaching days.",
-        ),
-        "instructor_schedule_compactness": (
-            "Some instructor schedules contain substantial idle gaps between sessions.",
-            "Where constraints permit, place each instructor's sessions closer together within the same day.",
-        ),
-        "instructor_teaching_day_distribution": (
-            "Some instructors are required to attend campus on many different days.",
-            "Where instructor availability and course requirements permit, consolidate each instructor's teaching into fewer days.",
-        ),
-        "room_capacity_fit": (
-            "Assigned rooms have substantial unused seating capacity.",
-            "Prefer smaller compatible rooms while preserving room capacity and room-type hard constraints.",
-        ),
-        "room_time_utilization": (
-            "The overall room inventory is lightly used during the defined timetable periods.",
-            "Review room inventory and the timetable operating window; this global metric does not identify a specific underused room.",
-        ),
-    }
-
+    metric_details = metric_details or {}
     findings: list[dict[str, Any]] = []
+
     for component in components:
-        score = component.get("score")
         key = str(component.get("key", "unknown"))
         label = str(component.get("label") or key.replace("_", " ").title())
-        if component.get("status") == "incomplete":
+        category = str(component.get("category", ""))
+        status = component.get("status")
+        detail = metric_details.get(key, {})
+        affected = detail.get("affected") or []
+        explanation = component.get("explanation") or ""
+        weight = float(component.get("weight") or 0.0)
+
+        if status == "incomplete":
             findings.append(
                 {
                     "key": key,
-                    "category": str(component.get("category", "")),
+                    "category": category,
+                    "perspective": category,
+                    "type": "incomplete_data",
+                    "related_metric": key,
                     "severity": "critical",
-                    "title": f"Cannot assess {label}",
-                    "recommendation": component.get(
-                        "explanation",
-                        "Resolve the missing or invalid timetable data, then reassess.",
+                    "priority_score": 1000.0,
+                    "title": detail.get("title") or f"Cannot check {label}",
+                    "what_is_wrong": (
+                        "This metric cannot be calculated reliably because required "
+                        "timetable data is missing or not valid."
                     ),
+                    "evidence": detail.get("evidence") or explanation,
+                    "where": detail.get("where") or "See the data issues shown on the page.",
+                    "who_affected": detail.get("who_affected") or "",
+                    "why_it_happens": detail.get("why_it_happens")
+                    or "Class, student group, room, or time-slot data is incomplete.",
+                    "recommendation": detail.get("recommendation")
+                    or "Fix the missing or invalid timetable data, then check again.",
+                    "expected_benefit": (
+                        "No overall score estimate is available until this metric can "
+                        "be scored."
+                    ),
+                    "affected": affected,
+                    "affected_count": len(affected),
                     "score": None,
                     "target_score_percent": 100.0,
                     "potential_overall_points": None,
                 }
             )
             continue
-        if component.get("status") != "complete" or score is None:
+
+        if status != "complete":
+            continue
+        score_value = component.get("score")
+        if score_value is None:
+            continue
+        score = float(score_value)
+        if score >= QUALITY_FINDING_THRESHOLD:
             continue
 
-        score = float(score)
-        if score >= 100.0:
-            continue
-
-        title, recommendation = recommendations.get(
-            key,
-            ("A quality metric is below the target range.", "Review this metric."),
-        )
-        category = str(component.get("category", ""))
-        metric_count = component_counts.get(category, 0)
         category_weight = stakeholder_weights.get(category)
         potential_points = (
-            category_weight / metric_count * (100.0 - score) / 100.0
-            if overall_score_valid and metric_count and category_weight is not None
+            (category_weight / 100.0)
+            * (weight / 100.0)
+            * (100.0 - score)
+            if overall_score_valid and category_weight is not None and weight > 0
             else None
         )
+        if score < CRITICAL_SCORE_THRESHOLD:
+            severity = "critical"
+        elif score < 65.0:
+            severity = "high"
+        elif score < 80.0:
+            severity = "medium"
+        else:
+            severity = "low"
+        if potential_points is not None:
+            expected_benefit = (
+                f"Up to {potential_points:.1f} points on the overall score if this "
+                "metric reaches 100 and every other metric stays the same "
+                f"({category_weight}% area weight × {weight:.0f}% metric weight "
+                f"× {100.0 - score:.1f} missing points). This is the highest possible "
+                "gain, not a guaranteed gain."
+            )
+        else:
+            expected_benefit = (
+                "The overall score is hidden, so an overall point estimate "
+                "cannot be given. The metric score itself shows the size of the gap."
+            )
         findings.append(
             {
                 "key": key,
                 "category": category,
-                "severity": "critical" if score < CRITICAL_SCORE_THRESHOLD
-                else "warning" if score < 70.0
-                else "opportunity",
-                "title": title,
-                "recommendation": recommendation,
-                "score": f"{score:.1f}",
+                "perspective": category,
+                "type": "measured_weakness",
+                "related_metric": key,
+                "severity": severity,
+                "priority_score": round(
+                    potential_points
+                    if potential_points is not None
+                    else (100.0 - score) * (weight / 100.0),
+                    2,
+                ),
+                "title": detail.get("title") or f"{label} is below the target",
+                "what_is_wrong": detail.get("what_is_wrong")
+                or f"{label} scored {score:.1f} out of 100.",
+                "evidence": detail.get("evidence") or explanation,
+                "where": detail.get("where") or "",
+                "who_affected": detail.get("who_affected") or "",
+                "why_it_happens": detail.get("why_it_happens")
+                or "The saved timetable layout lowers this score.",
+                "recommendation": detail.get("recommendation")
+                or "Review the affected items and improve this score where the rules allow.",
+                "expected_benefit": expected_benefit,
+                "affected": affected,
+                "affected_count": len(affected),
+                "score": round(score, 1),
                 "target_score_percent": 100.0,
                 "potential_overall_points": (
                     round(potential_points, 1)
@@ -1006,10 +938,9 @@ def build_quality_diagnostics(
 
     findings.sort(
         key=lambda item: (
-            -(item["potential_overall_points"] or 0.0),
-            {"critical": 0, "warning": 1, "opportunity": 2}.get(
-                item["severity"], 3
-            ),
+            0 if item["type"] == "incomplete_data" else 1,
+            -float(item.get("priority_score") or 0.0),
+            SEVERITY_ORDER.get(item.get("severity", "info"), 5),
         )
     )
 
@@ -1018,10 +949,12 @@ def build_quality_diagnostics(
         "finding_count": len(findings),
         "findings": findings,
         "limitations": [
-            "Findings are based on quality scores and are not proof that a suggested change is feasible.",
-            "Hard-constraint validation is separate from quality scoring.",
-            "Room-time utilization assumes all rooms are available during every defined time slot because individual room availability is not stored.",
-            "Student course distribution is measured per course-specific student group, not across a student's complete set of courses.",
-            "A low metric score does not prove that a recommended timetable change is feasible.",
+            "Issues describe measured weaknesses in the saved timetable. They do not prove that a suggested change is valid or that no better timetable exists.",
+            "Expected points use each metric's set weight and assume all other metrics stay the same. They are the highest possible gain, not predicted results.",
+            "Scheduling rule violations hide the overall score and are reported separately from quality issues.",
+            "Student class load uses data by student group, built from academic term plus group number, because individual student enrollments are not stored.",
+            "Room usage assumes every room is free in every defined period because room calendars are not stored.",
+            "Instructor availability is limited to the stored Friday-available flag. Preferred teaching days and locations are not stored.",
+            "A metric that cannot be measured is skipped in its area average and lowers the highest possible overall score instead of adding points.",
         ],
     }

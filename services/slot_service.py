@@ -83,7 +83,7 @@ def build_daily_periods(
     if (day_end - cursor) != timedelta(minutes=required_minutes):
         raise HTTPException(
             status_code=422,
-            detail="The daily window must fit 6 periods of 100 minutes with 20-minute breaks (08:30–20:10).",
+            detail="The daily time window must fit 6 periods of 100 minutes with 20-minute breaks (08:30–20:10).",
         )
 
     periods = []
@@ -100,7 +100,7 @@ def replace_weekly_time_slots(values: dict[str, Any]) -> list[dict[str, Any]]:
     if set(values) != required_fields:
         raise HTTPException(
             status_code=422,
-            detail="Enter the start and end of the daily schedule.",
+            detail="Enter the start and end times of the day.",
         )
     periods = build_daily_periods(values["start_time"], values["end_time"])
     expected = sorted(
@@ -179,7 +179,7 @@ def replace_weekly_time_slots(values: dict[str, Any]) -> list[dict[str, Any]]:
         if psycopg and isinstance(error, psycopg.Error):
             raise HTTPException(
                 status_code=400,
-                detail="Could not save the weekly periods; check the daily time window.",
+                detail="Could not save the weekly periods. Check the daily start and end times.",
             ) from error
         raise
 

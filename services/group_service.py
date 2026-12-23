@@ -126,7 +126,7 @@ def add_missing_groups(
     if existing_total > total_students:
         raise HTTPException(
             status_code=409,
-            detail="Existing course groups contain more students than the course total.",
+            detail="The current student groups add up to more students than the course total.",
         )
 
     first_group_number = max(

@@ -1,38 +1,64 @@
 import { h, clear } from "./dom.js";
-import { state, setGenerationStatus } from "./state.js";
+import {
+  state,
+  setGenerationStatus,
+  selectOptimizationMode,
+  saveLastGenerationMeta
+} from "./state.js";
 import { api } from "./api.js";
 import { iconHtml } from "./icons.js";
 import { toast, badge, iconSpan } from "./ui.js";
 import { renderSchedule } from "./schedule.js";
 
 const CONSTRAINTS = [
-  "No instructor, room, or student-group conflicts.",
-  "Room capacity and room type must fit each in-person session.",
-  "Each instructor and each student group has at most four sessions per day.",
-  "Groups attend at most five days per week, with at least two days off.",
-  "No idle gaps between a student group's sessions on the same day.",
-  "Groups with at least three weekly courses get at least three different courses on each non-Friday attended day.",
-  "Friday is used only by Friday-available instructors; seconded offline lectures use Friday, then Saturday, across two consecutive periods (every other week).",
-  "Online lectures do not use a physical room.",
-  "Locked session placements keep their room and day/time."
+  "No instructor, room, or student group has two classes at the same time.",
+  "The room size and room type must fit each in-person class.",
+  "Each instructor and each student group has at most four classes per day.",
+  "Student groups come to campus on at most five days per week, with at least two days off.",
+  "No free periods between a student group's classes on the same day.",
+  "A student group with three or more courses per week gets at least three different courses on each attended day other than Friday.",
+  "Friday is used only by Friday-available instructors. Seconded in-person lectures use Friday, then Saturday, in two periods in a row every other week.",
+  "Online lectures do not use a room.",
+  "Locked classes keep their room and day/time."
 ];
 
 export async function loadOptimizers() {
   try {
-    const optimizers = await api("/api/optimizers");
+    const [optimizers, modes] = await Promise.all([
+      api("/api/optimizers"),
+      api("/api/optimization-modes")
+    ]);
     state.optimizers = Array.isArray(optimizers) ? optimizers : [];
+    state.optimizationModes = Array.isArray(modes) ? modes : [];
     state.optimizerError = "";
     if (!state.optimizers.some((item) => item.id === state.selectedOptimizerId)) {
       const fallback = state.optimizers.find((item) => item.is_default) || state.optimizers[0];
       state.selectedOptimizerId = fallback ? fallback.id : "cp_sat";
     }
+    if (!state.optimizationModes.some((item) => item.id === state.selectedOptimizationMode)) {
+      const fallback = state.optimizationModes.find((item) => item.is_default) || state.optimizationModes[0];
+      state.selectedOptimizationMode = fallback ? fallback.id : "balanced";
+    }
   } catch (error) {
-    console.warn("Could not fetch optimizers list:", error);
+    console.warn("Could not fetch generation options:", error);
     state.optimizers = [];
+    state.optimizationModes = [];
     state.optimizerError = error instanceof Error ? error.message : String(error);
   } finally {
     state.optimizersLoaded = true;
   }
+}
+
+function optimizerSupportsMode(modeId) {
+  const selected = state.optimizers.find((item) => item.id === state.selectedOptimizerId);
+  if (!selected || !Array.isArray(selected.supported_modes)) return true;
+  return selected.supported_modes.includes(modeId);
+}
+
+function optimizationModeLabel(modeId, providedName = "") {
+  if (providedName) return providedName;
+  const mode = state.optimizationModes.find((item) => item.id === modeId);
+  return mode ? mode.name : modeId || "Balanced Strategy";
 }
 
 function rerenderGeneration() {
@@ -68,11 +94,9 @@ function buildOptimizerSection() {
       h(
         "div",
         { class: "optimizer-error" },
-        h(
-          "div",
-          { class: "alert alert-error", role: "alert" },
+              h("div", { class: "alert alert-error", role: "alert" },
           iconSpan("alert-circle", 16),
-          h("span", { text: `Could not load the optimizers list: ${state.optimizerError}. Generation will use the default optimizer (cp_sat).` })
+          h("span", { text: `Could not load the timetable options: ${state.optimizerError}. The default method (CP-SAT) and Balanced Strategy will be used.` })
         ),
         h("div", null, retryButton)
       )
@@ -83,12 +107,12 @@ function buildOptimizerSection() {
     wrap.appendChild(
       h("div", { class: "alert alert-warning" },
         iconSpan("alert-triangle", 16),
-        h("span", { text: "No optimizers were returned by the backend. Generation will use the default optimizer (cp_sat)." })
+        h("span", { text: "No build methods were returned. The default method (CP-SAT) will be used." })
       )
     );
     return wrap;
   }
-  const list = h("div", { class: "optimizer-list", role: "radiogroup", "aria-label": "Optimizer" });
+  const list = h("div", { class: "optimizer-list", role: "radiogroup", "aria-label": "Build method" });
   state.optimizers.forEach((optimizer) => {
     const selected = optimizer.id === state.selectedOptimizerId;
     const radio = h("input", {
@@ -100,6 +124,9 @@ function buildOptimizerSection() {
     radio.addEventListener("change", () => {
       if (radio.checked) {
         state.selectedOptimizerId = optimizer.id;
+        if (!optimizerSupportsMode(state.selectedOptimizationMode)) {
+          selectOptimizationMode("balanced");
+        }
         rerenderGeneration();
       }
     });
@@ -114,6 +141,66 @@ function buildOptimizerSection() {
         ),
         optimizer.description
           ? h("p", { class: "optimizer-desc", text: optimizer.description })
+          : null
+      )
+    );
+    list.appendChild(card);
+  });
+  wrap.appendChild(list);
+  return wrap;
+}
+
+function buildOptimizationModeSection() {
+  const wrap = h("div", null);
+  if (!state.optimizersLoaded) {
+    wrap.appendChild(
+      h("div", { class: "skeleton-table", "aria-hidden": "true" },
+        h("div", { class: "skeleton", style: { width: "60%" } }),
+        h("div", { class: "skeleton", style: { width: "75%" } })
+      )
+    );
+    return wrap;
+  }
+  if (!state.optimizationModes.length) {
+    wrap.appendChild(
+      h("div", { class: "alert alert-warning" },
+        iconSpan("alert-triangle", 16),
+        h("span", { text: "No scheduling strategies were returned. The builder will use Balanced Strategy." })
+      )
+    );
+    return wrap;
+  }
+  const list = h("div", { class: "optimizer-list", role: "radiogroup", "aria-label": "Scheduling strategy" });
+  state.optimizationModes.forEach((mode) => {
+    const supported = optimizerSupportsMode(mode.id);
+    const selected = mode.id === state.selectedOptimizationMode;
+    const radio = h("input", {
+      type: "radio",
+      name: "optimization-mode",
+      value: mode.id,
+      checked: selected,
+      disabled: !supported
+    });
+    radio.addEventListener("change", () => {
+      if (radio.checked) {
+        selectOptimizationMode(mode.id);
+        rerenderGeneration();
+      }
+    });
+    const card = h(
+      "label",
+      { class: `optimizer-card${selected ? " selected" : ""}`, dataset: { optimizationMode: mode.id } },
+      radio,
+      h("div", { class: "optimizer-content" },
+        h("div", { class: "optimizer-name" },
+          h("span", { text: mode.name || mode.id }),
+          mode.is_default ? badge("Default", "blue") : null
+        ),
+        mode.description
+          ? h("p", { class: "optimizer-desc", text: mode.description })
+          : null,
+        !supported
+          ? h("p", { class: "optimizer-desc muted", text: "Available only with the Best Quality (CP-SAT) method." })
           : null
       )
     );
@@ -142,10 +229,10 @@ function buildReadinessCard() {
   const instructors = state.data.instructors || [];
   const termsWithOfferings = new Set(offerings.map((item) => item.academic_term_id)).size;
   const rows = [
-    ["Academic terms with offerings", termsWithOfferings],
+    ["Terms with course offerings", termsWithOfferings],
     ["Course offerings", offerings.length],
     ["Student groups", groups.length],
-    ["Weekly time slots", slots.length],
+    ["Weekly teaching periods", slots.length],
     ["Rooms", rooms.length],
     ["Instructors", instructors.length]
   ];
@@ -163,7 +250,7 @@ function buildReadinessCard() {
     body.appendChild(
       h("div", { class: "alert alert-warning", style: { marginTop: "12px" } },
         iconSpan("alert-triangle", 16),
-        h("span", { text: "Add course offerings, student groups, and weekly time slots before generating a timetable." })
+        h("span", { text: "Add course offerings, student groups, and weekly teaching periods before you build a timetable." })
       )
     );
   }
@@ -175,8 +262,8 @@ function buildConstraintsCard() {
     "section",
     { class: "card" },
     h("div", { class: "card-body" },
-      h("div", { class: "section-heading", text: "Hard academic constraints" }),
-      h("p", { class: "section-help", text: "The solver always enforces these rules. They are not traded against quality." }),
+      h("div", { class: "section-heading", text: "Required scheduling rules" }),
+      h("p", { class: "section-help", text: "The builder always applies these rules. It never trades them for a higher score." }),
       h("ul", { class: "constraint-list", style: { marginTop: "12px" } },
         CONSTRAINTS.map((item) =>
           h("li", null, iconSpan("shield-check", 15), h("span", { text: item }))
@@ -195,7 +282,7 @@ function buildCurrentTimetableCard() {
     body.appendChild(
       h("div", { class: "current-tt-grid" },
         h("div", { class: "result-item" },
-          h("span", { class: "result-label", text: "Scheduled sessions" }),
+          h("span", { class: "result-label", text: "Scheduled classes" }),
           h("span", { class: "result-value", text: String(latest.scheduled_sessions ?? latest.sessions.length) })
         ),
         h("div", { class: "result-item" },
@@ -206,30 +293,30 @@ function buildCurrentTimetableCard() {
           })
         ),
         h("div", { class: "result-item" },
-          h("span", { class: "result-label", text: "Locked placements" }),
+          h("span", { class: "result-label", text: "Locked classes" }),
           h("span", { class: "result-value", text: String(lockedCount) })
         ),
         h("div", { class: "result-item" },
           h("span", { class: "result-label", text: "Status" }),
-          h("span", null, badge(latest.is_current === false ? "Needs regeneration" : "Current", latest.is_current === false ? "amber" : "green"))
+          h("span", null, badge(latest.is_current === false ? "Out of date" : "Current", latest.is_current === false ? "amber" : "green"))
         )
       )
     );
     body.appendChild(
       h("div", { class: "current-tt-actions" },
         h("a", { class: "btn btn-secondary btn-sm", href: "#/timetable" }, iconSpan("calendar-days", 15), h("span", { text: "Open timetable" })),
-        h("a", { class: "btn btn-ghost btn-sm", href: "#/diagnostics" }, iconSpan("activity", 15), h("span", { text: "Diagnostics" }))
+        h("a", { class: "btn btn-ghost btn-sm", href: "#/diagnostics" }, iconSpan("activity", 15), h("span", { text: "Schedule Check" }))
       )
     );
   } else if (state.savedStale) {
     body.appendChild(
       h("div", { class: "alert alert-warning" },
         iconSpan("alert-triangle", 16),
-        h("span", { text: "The saved timetable predates the current scheduling rules. Generate a new timetable to apply them." })
+        h("span", { text: "The saved timetable uses old scheduling rules. Generate a new timetable to apply the current rules." })
       )
     );
   } else {
-    body.appendChild(h("p", { class: "muted", text: "No timetable is saved yet. Generate one to create the schedule." }));
+    body.appendChild(h("p", { class: "muted", text: "No timetable is saved yet. Generate one to create the timetable." }));
   }
   return h(
     "section",
@@ -252,16 +339,24 @@ function buildResultSummary() {
     (state.optimizers.find((item) => item.id === result.optimizer) || {}).name ||
     result.optimizer ||
     "—";
+  const modeLabel = optimizationModeLabel(
+    result.optimization_mode,
+    result.optimization_mode_name
+  );
   return h(
     "div",
     { class: "result-summary" },
     h("div", { class: "result-grid" },
       h("div", { class: "result-item" },
-        h("span", { class: "result-label", text: "Sessions scheduled" }),
+        h("span", { class: "result-label", text: "Classes scheduled" }),
         h("span", { class: "result-value", text: String(result.scheduled_sessions) })
       ),
       h("div", { class: "result-item" },
-        h("span", { class: "result-label", text: "Optimizer" }),
+        h("span", { class: "result-label", text: "Scheduling strategy" }),
+        h("span", { class: "result-value", text: modeLabel })
+      ),
+      h("div", { class: "result-item" },
+        h("span", { class: "result-label", text: "Build method" }),
         h("span", { class: "result-value", text: optimizerLabel })
       ),
       h("div", { class: "result-item" },
@@ -278,7 +373,7 @@ function buildResultSummary() {
     ),
     h("div", { class: "result-actions" },
       h("a", { class: "btn btn-secondary btn-sm", href: "#/timetable" }, iconSpan("calendar-days", 15), h("span", { text: "Open timetable" })),
-      h("a", { class: "btn btn-ghost btn-sm", href: "#/diagnostics" }, iconSpan("activity", 15), h("span", { text: "View diagnostics" }))
+      h("a", { class: "btn btn-ghost btn-sm", href: "#/diagnostics" }, iconSpan("activity", 15), h("span", { text: "View schedule check" }))
     )
   );
 }
@@ -298,7 +393,7 @@ export function renderGenerationPage(container) {
       disabled: running || !state.dataReady
     },
     iconSpan(running ? "loader" : "sparkles", 18),
-    h("span", { text: running ? "Solving…" : "Generate all terms" })
+    h("span", { text: running ? "Building…" : "Generate timetable for all terms" })
   );
   generateButton.addEventListener("click", () => {
     runGeneration();
@@ -333,18 +428,23 @@ export function renderGenerationPage(container) {
       h("div", null,
         h("h2", { text: "Generate timetable" }),
         h("p", {
-          text: "The solver builds one timetable for all academic terms together so that instructor and room conflicts are avoided across terms. It aims to produce the highest-quality timetable possible while respecting every hard academic constraint, not merely any feasible timetable."
+          text: "The builder makes one timetable for all academic terms together, so instructors and rooms do not clash between terms. It aims for the best quality timetable while following every required scheduling rule. It does more than find any valid timetable."
         })
       )
     ),
     h("ul", { class: "info-list" },
-      h("li", null, iconSpan("layers", 16), h("span", { text: "All academic terms are scheduled together to avoid instructor and room conflicts." })),
-      h("li", null, iconSpan("shield-check", 16), h("span", { text: "Hard constraints are always enforced before quality is considered: room fit, instructor availability, conflicts, daily limits, no-gap rules, and attendance-day rules." })),
-      h("li", null, iconSpan("trending-up", 16), h("span", { text: "Among feasible timetables, the selected optimizer aims for the highest-quality result. Hard constraints are never traded for quality." }))
+      h("li", null, iconSpan("layers", 16), h("span", { text: "All academic terms are scheduled together to avoid clashes between instructors and rooms." })),
+      h("li", null, iconSpan("shield-check", 16), h("span", { text: "Required scheduling rules always come first, before quality: room fit, instructor availability, no clashes, daily limits, no-gap rules, and days on campus." })),
+      h("li", null, iconSpan("trending-up", 16), h("span", { text: "Among valid timetables, the selected build method aims for the best quality result. Required rules are never traded for quality." }))
     ),
     h("div", null,
-      h("div", { class: "section-heading", text: "Optimizer" }),
-      h("p", { class: "section-help", text: "Choose the algorithm used to build the timetable. Available optimizers come from the backend." }),
+      h("div", { class: "section-heading", text: "Scheduling Strategy" }),
+      h("p", { class: "section-help", text: "Choose what the builder should focus on. The required scheduling rules stay the same for every strategy." }),
+      buildOptimizationModeSection()
+    ),
+    h("div", null,
+      h("div", { class: "section-heading", text: "Build method" }),
+      h("p", { class: "section-help", text: "Choose how the timetable is built. The available methods come from the server." }),
       buildOptimizerSection()
     ),
     h("div", { class: "gen-action-row" },
@@ -352,8 +452,8 @@ export function renderGenerationPage(container) {
       h("span", {
         class: "gen-hint",
         text: !state.dataReady
-          ? "Loading timetable data before generation can start."
-          : "Generation can take a while. Manual changes are replaced, while locked placements are preserved."
+          ? "Wait for the timetable data to finish loading before you generate."
+          : "Building can take a few minutes. Manual changes are replaced, but locked classes stay in place."
       })
     ),
     progress,
@@ -374,7 +474,7 @@ export function renderGenerationPage(container) {
 export async function runGeneration() {
   if (state.generation.running) return;
   if (!state.dataReady) {
-    const message = "Wait for timetable data to finish loading before generating.";
+    const message = "Wait for the timetable data to finish loading before you generate.";
     setGenerationStatus("error", message);
     toast("error", message);
     rerenderGeneration();
@@ -382,22 +482,36 @@ export async function runGeneration() {
   }
   state.generation.running = true;
   state.generation.result = null;
-  setGenerationStatus("", "The solver is generating your timetable. This may take a little while…");
+  setGenerationStatus("", "The timetable is being built. This may take a little while…");
   rerenderGeneration();
   try {
     const optimizer = state.selectedOptimizerId || "cp_sat";
+    const optimizationMode = state.selectedOptimizationMode || "balanced";
     const result = await api("/api/generate", {
       method: "POST",
-      body: JSON.stringify({ optimizer })
+      body: JSON.stringify({ optimizer, optimization_mode: optimizationMode })
     });
     state.generation.result = {
       scheduled_sessions: result.scheduled_sessions,
       optimizer: result.optimizer || optimizer,
-      optimizer_name: result.optimizer_name || ""
+      optimizer_name: result.optimizer_name || "",
+      optimization_mode: result.optimization_mode || optimizationMode,
+      optimization_mode_name: result.optimization_mode_name || ""
     };
+    state.lastGeneration = saveLastGenerationMeta({
+      optimizer: state.generation.result.optimizer,
+      optimizer_name: state.generation.result.optimizer_name,
+      optimization_mode: state.generation.result.optimization_mode,
+      optimization_mode_name: state.generation.result.optimization_mode_name,
+      saved_at: new Date().toISOString()
+    }) || state.lastGeneration;
     renderSchedule(result);
-    const optimizerLabel = result.optimizer_name ? ` using ${result.optimizer_name}` : "";
-    const message = `${result.scheduled_sessions} sessions scheduled${optimizerLabel} and saved.`;
+    const optimizerLabel = result.optimizer_name ? ` with the ${result.optimizer_name} method` : "";
+    const modeLabel = optimizationModeLabel(
+      result.optimization_mode || optimizationMode,
+      result.optimization_mode_name
+    );
+    const message = `Timetable built and saved: ${result.scheduled_sessions} classes scheduled with ${modeLabel}${optimizerLabel}.`;
     setGenerationStatus("success", message);
     toast("success", message);
   } catch (error) {

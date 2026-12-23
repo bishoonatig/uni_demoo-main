@@ -12,11 +12,11 @@ const CATEGORY_ORDER = ["students", "instructors", "university"];
 
 const QUICK_LINKS = [
   { label: "Course Offerings", description: "Manage offerings", href: "#/course-offerings", icon: "layers" },
-  { label: "Student Groups", description: "View generated groups", href: "#/student-groups", icon: "users-round" },
-  { label: "Time Slots", description: "Weekly periods", href: "#/time-slots", icon: "clock" },
-  { label: "Timetable", description: "View schedule", href: "#/timetable", icon: "calendar-days" },
-  { label: "Generation", description: "Build timetable", href: "#/generation", icon: "sparkles" },
-  { label: "Diagnostics", description: "Quality analysis", href: "#/diagnostics", icon: "activity" }
+  { label: "Student Groups", description: "View student groups", href: "#/student-groups", icon: "users-round" },
+  { label: "Time Slots", description: "Weekly teaching periods", href: "#/time-slots", icon: "clock" },
+  { label: "Timetable", description: "View timetable", href: "#/timetable", icon: "calendar-days" },
+  { label: "Generation", description: "Build a timetable", href: "#/generation", icon: "sparkles" },
+  { label: "Schedule Check", description: "Check quality and rules", href: "#/diagnostics", icon: "activity" }
 ];
 
 function renderDashboardSkeleton(container) {
@@ -50,26 +50,45 @@ function renderDashboardSkeleton(container) {
 
 function progressVariant(score) {
   if (score == null) return "";
-  if (Number(score) >= 75) return "good";
-  if (Number(score) >= 50) return "mid";
+  if (Number(score) >= 85) return "good";
+  if (Number(score) >= 70) return "ok";
+  if (Number(score) >= 55) return "mid";
   return "bad";
+}
+
+function buildRetryError(title, message) {
+  const retryButton = h("button", {
+    type: "button",
+    class: "btn btn-secondary btn-sm"
+  }, iconSpan("refresh", 15), h("span", { text: "Retry" }));
+  retryButton.addEventListener("click", () => window.location.reload());
+  return h("div", { class: "card-body" },
+    h("div", { class: "alert alert-error", role: "alert" },
+      iconSpan("alert-circle", 16),
+      h("span", { text: `${title}: ${message}` })
+    ),
+    h("div", { style: { marginTop: "12px" } }, retryButton)
+  );
 }
 
 function buildOverviewBody() {
   const latest = state.latestSchedule;
   const status = state.generation.status || { kind: "", text: "" };
   if (!latest) {
-    const title = state.savedStale ? "Saved timetable needs regeneration" : "No timetable generated yet";
+    if (state.scheduleError) {
+      return buildRetryError("Could not load the saved timetable", state.scheduleError);
+    }
+    const title = state.savedStale ? "Saved timetable is out of date" : "No timetable yet";
     const message = state.savedStale
-      ? "The saved timetable predates the current scheduling rules. Generate a new timetable to apply them."
-      : "Generate a timetable to schedule all academic terms together and avoid instructor and room conflicts.";
+      ? "The saved timetable uses old scheduling rules. Generate a new timetable to apply the current rules."
+      : "Generate a timetable to schedule all terms together and avoid clashes between instructors and rooms.";
     return h("div", { class: "card-body" },
       emptyState({
         iconName: "calendar-days",
         title,
         message,
         action: {
-          label: "Generate timetable",
+          label: "Build a timetable",
           onClick: () => {
             window.location.hash = "#/generation";
           }
@@ -84,15 +103,48 @@ function buildOverviewBody() {
     );
   }
 
+  const sessions = Array.isArray(latest.sessions) ? latest.sessions : [];
   const quality = latest.quality || null;
-  const sessionCount = latest.scheduled_sessions ?? latest.sessions.length;
-  const lockedCount = latest.sessions.filter((session) => session.is_locked).length;
-  const optimizerLabel =
-    latest.optimizer_name ||
-    (state.optimizers.find((item) => item.id === latest.optimizer) || {}).name ||
-    (latest.optimizer || "—");
+  const sessionCount = latest.scheduled_sessions ?? sessions.length;
+  const lockedCount = sessions.filter((session) => session.is_locked).length;
+  const lastGeneration = state.lastGeneration || {};
+  const selectedOptimizer = state.optimizers.find((item) => item.id === state.selectedOptimizerId);
+  const selectedMode = state.optimizationModes.find(
+    (item) => item.id === state.selectedOptimizationMode
+  );
+  let optimizerLabel = latest.optimizer_name || lastGeneration.optimizer_name || "";
+  if (!optimizerLabel && latest.optimizer) {
+    optimizerLabel =
+      (state.optimizers.find((item) => item.id === latest.optimizer) || {}).name ||
+      latest.optimizer;
+  }
+  if (!optimizerLabel) {
+    optimizerLabel = selectedOptimizer
+      ? `${selectedOptimizer.name || selectedOptimizer.id} (selected)`
+      : "Not recorded";
+  }
+  let modeLabel = latest.optimization_mode_name || lastGeneration.optimization_mode_name || "";
+  if (!modeLabel && (latest.optimization_mode || lastGeneration.optimization_mode)) {
+    modeLabel =
+      (state.optimizationModes.find(
+        (item) => item.id === (latest.optimization_mode || lastGeneration.optimization_mode)
+      ) || {}).name || (latest.optimization_mode || lastGeneration.optimization_mode);
+  }
+  if (!modeLabel) {
+    modeLabel = selectedMode
+      ? `${selectedMode.name || selectedMode.id} (selected)`
+      : "Balanced Strategy";
+  }
 
   const body = h("div", { class: "card-body" });
+  if (state.scheduleError) {
+    body.appendChild(
+      h("div", { class: "alert alert-warning", style: { marginBottom: "12px" }, role: "alert" },
+        iconSpan("alert-triangle", 16),
+        h("span", { text: `Could not refresh the saved timetable: ${state.scheduleError}` })
+      )
+    );
+  }
 
   if (quality && quality.score_percent != null) {
     const categories = quality.stakeholder_categories || {};
@@ -124,42 +176,48 @@ function buildOverviewBody() {
     );
   } else if (quality) {
     body.appendChild(
-      h("p", { class: "muted", text: "The overall quality score is not available for the current timetable. Open Diagnostics for category details." })
+      h("p", { class: "muted", text: "The overall quality score is not available for the current timetable. Open Schedule Check for details." })
     );
   } else {
     body.appendChild(
-      h("p", { class: "muted", text: "Quality assessment is not available for the current timetable." })
+      h("p", { class: "muted", text: "The quality check is not available for the current timetable." })
     );
   }
 
   body.appendChild(
     h("div", { class: "overview-summary" },
       h("div", { class: "summary-item" },
-        h("span", { class: "summary-label", text: "Scheduled sessions" }),
+        h("span", { class: "summary-label", text: "Scheduled classes" }),
         h("span", { class: "summary-value", text: String(sessionCount) })
       ),
       h("div", { class: "summary-item" },
         h("span", { class: "summary-label", text: "Status" }),
         h("span", { class: "summary-value" },
-          badge(latest.is_current === false ? "Needs regeneration" : "Current", latest.is_current === false ? "amber" : "green")
+          badge(latest.is_current === false ? "Out of date" : "Current", latest.is_current === false ? "amber" : "green")
         )
       ),
       h("div", { class: "summary-item" },
-        h("span", { class: "summary-label", text: "Locked placements" }),
+        h("span", { class: "summary-label", text: "Locked classes" }),
         h("span", { class: "summary-value", text: String(lockedCount) })
       ),
       h("div", { class: "summary-item" },
-        h("span", { class: "summary-label", text: "Optimizer" }),
+        h("span", { class: "summary-label", text: "Build method" }),
         h("span", { class: "summary-value", text: optimizerLabel })
-      )
+      ),
+      modeLabel
+        ? h("div", { class: "summary-item" },
+            h("span", { class: "summary-label", text: "Scheduling strategy" }),
+            h("span", { class: "summary-value", text: modeLabel })
+          )
+        : null
     )
   );
 
   body.appendChild(
     h("div", { class: "overview-actions" },
       h("a", { class: "btn btn-secondary btn-sm", href: "#/timetable" }, iconSpan("calendar-days", 15), h("span", { text: "Open timetable" })),
-      h("a", { class: "btn btn-ghost btn-sm", href: "#/generation" }, iconSpan("sparkles", 15), h("span", { text: "Generate" })),
-      h("a", { class: "btn btn-ghost btn-sm", href: "#/diagnostics" }, iconSpan("activity", 15), h("span", { text: "Diagnostics" }))
+      h("a", { class: "btn btn-ghost btn-sm", href: "#/generation" }, iconSpan("sparkles", 15), h("span", { text: "Generate timetable" })),
+      h("a", { class: "btn btn-ghost btn-sm", href: "#/diagnostics" }, iconSpan("activity", 15), h("span", { text: "Schedule Check" }))
     )
   );
 
@@ -188,7 +246,7 @@ function buildSystemStatusCard() {
   if (latest) {
     if (latest.is_current === false) {
       ttDot = "warn";
-      ttValue = "Needs regeneration";
+      ttValue = "Out of date";
       ttClass = "warn";
     } else {
       ttDot = "ok";
@@ -197,12 +255,12 @@ function buildSystemStatusCard() {
     }
   } else if (state.savedStale) {
     ttDot = "warn";
-    ttValue = "Needs regeneration";
+    ttValue = "Out of date";
     ttClass = "warn";
   }
 
   const slotDot = slots.length ? "ok" : "warn";
-  const slotValue = slots.length ? `${slots.length} periods defined` : "No time slots defined";
+  const slotValue = slots.length ? `${slots.length} teaching periods defined` : "No teaching periods defined";
   const slotClass = slots.length ? "ok" : "warn";
 
   let optimizerValue = "Loading…";
@@ -210,7 +268,7 @@ function buildSystemStatusCard() {
   let optimizerClass = "";
   if (state.optimizersLoaded) {
     if (state.optimizerError && !state.optimizers.length) {
-      optimizerValue = "Could not load list";
+      optimizerValue = "Could not load the list";
       optimizerDot = "warn";
       optimizerClass = "warn";
     } else if (state.optimizers.length) {
@@ -218,8 +276,30 @@ function buildSystemStatusCard() {
       optimizerDot = "ok";
       optimizerClass = "ok";
     } else {
-      optimizerValue = "Default optimizer";
+      optimizerValue = "Default build method";
       optimizerDot = "warn";
+    }
+  }
+
+  const selectedMode = state.optimizationModes.find(
+    (item) => item.id === state.selectedOptimizationMode
+  );
+  let strategyValue = "Loading…";
+  let strategyDot = "";
+  let strategyClass = "";
+  if (state.optimizersLoaded) {
+    if (state.optimizerError && !state.optimizationModes.length) {
+      strategyValue = "Could not load strategies";
+      strategyDot = "warn";
+      strategyClass = "warn";
+    } else if (selectedMode) {
+      strategyValue = selectedMode.name || selectedMode.id;
+      strategyDot = "ok";
+      strategyClass = "ok";
+    } else {
+      strategyValue = "No strategy selected";
+      strategyDot = "warn";
+      strategyClass = "warn";
     }
   }
 
@@ -227,7 +307,8 @@ function buildSystemStatusCard() {
     ["Database", dbDot, dbValueClass, state.db.message],
     ["Timetable", ttDot, ttClass, ttValue],
     ["Time slots", slotDot, slotClass, slotValue],
-    ["Optimizers", optimizerDot, optimizerClass, optimizerValue]
+    ["Build methods", optimizerDot, optimizerClass, optimizerValue],
+    ["Scheduling strategy", strategyDot, strategyClass, strategyValue]
   ];
 
   return h(
@@ -321,7 +402,7 @@ export function renderDashboard(container) {
       value: (data.student_groups || []).length,
       icon: "users-round",
       href: "#/student-groups",
-      meta: "Generated from course offerings"
+      meta: "Created from course offerings"
     },
     {
       label: "Course Offerings",
@@ -335,7 +416,7 @@ export function renderDashboard(container) {
       value: (data.academic_terms || []).length,
       icon: "calendar",
       href: "#/academic-terms",
-      meta: "Organize offerings and schedules"
+      meta: "Group offerings and timetables"
     }
   ];
 
@@ -361,11 +442,20 @@ export function renderDashboard(container) {
     h("div", { class: "card-header" },
       h("div", null,
         h("div", { class: "card-title", text: "Timetable overview" }),
-        h("p", { class: "card-subtitle", text: "Current saved timetable and quality snapshot." })
+        h("p", { class: "card-subtitle", text: "Saved timetable and quality score at a glance." })
       )
     ),
     buildOverviewBody()
   );
+
+  if (state.dataError) {
+    container.appendChild(
+      h("div", { class: "alert alert-error", role: "alert", style: { marginBottom: "16px" } },
+        iconSpan("alert-circle", 16),
+        h("span", { text: `Some records could not be loaded: ${state.dataError}` })
+      )
+    );
+  }
 
   container.append(
     statsGrid,
