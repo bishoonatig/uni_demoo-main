@@ -131,7 +131,7 @@ Input data and hard constraints were identical for both generations: 358 session
 | Overall quality score | 86.2 | 86.4 |
 | Student perspective | 77.2 | 77.2 |
 | Instructor perspective | 81.0 | 82.1 |
-| University perspective | 99.7 | 99.4 |
+| Room Suitability perspective | 99.7 | 99.4 |
 | Instructor compactness metric | 85.1 | 87.5 |
 | Instructor daily balance metric | 78.2 | 77.4 |
 | Instructor teaching-day metric | 77.1 | 78.0 |
@@ -164,7 +164,7 @@ What improved and what did not:
 - **Slightly worse:** instructor daily workload balance and worst-instructor balance. Consolidating and compacting sessions puts more teaching minutes on fewer days, so daily minute distribution is less even even though total idle time falls. The overload guardrail limits very heavy days; the balance metric is reported as a real trade-off, not hidden.
 - **Unchanged:** longest daily span (700 minutes). The same instructor has a long span because of shared cohort placements and room/slot availability; the hard limits and shared sessions prevent shortening it in this data. Maximum teaching days (6) is also unchanged because shared cohorts and the 5-day cohort limit force some instructors across 6 days.
 - **Student guardrail result:** the student perspective score is unchanged at 77.2. Daily intensity improved by 2.0 points; workload balance and campus attendance dropped slightly by 1.2 and 0.3 points. Hard feasibility stays valid with zero violations.
-- **University result:** room-type suitability dropped 0.3 points because the new instructor placements slightly reduced preferred section-room matches. Room capacity remains a hard constraint only.
+- **Room Suitability result:** room-type suitability dropped 0.3 points because the new instructor placements slightly reduced preferred section-room matches. Room capacity remains a hard constraint only.
 
 These are measured outputs from the two actual generated timetables. The overall quality score change (86.2 → 86.4) is small because the assessment weights students and university at 35% each and does not change for this feature; the mode difference is in the timetable itself.
 

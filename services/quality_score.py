@@ -72,14 +72,14 @@ STAKEHOLDER_METRICS = {
 }
 
 METRIC_LABELS = {
-    "course_distribution": "Even Spread of Classes",
+    "course_distribution": "Even Spread of Repeated Classes",
     "student_daily_workload_balance": "Student Daily Class Balance",
     "student_daily_workload_intensity": "Student Daily Class Load",
     "student_attendance_days": "Days on Campus",
     "instructor_daily_workload_balance": "Instructor Daily Teaching Balance",
     "instructor_schedule_compactness": "Fewer Gaps in Instructor Days",
     "instructor_teaching_day_distribution": "Instructor Teaching Days",
-    "room_type_suitability": "Right Room Type",
+    "room_type_suitability": "Suitable Room Type",
 }
 
 RATING_BANDS = (
@@ -94,13 +94,12 @@ INTENSITY_COMFORT_MINUTES = 300
 INTENSITY_ZERO_MINUTES = 540
 CAMPUS_DAY_DECAY = 0.85
 TEACHING_DAY_PENALTY = 10.0
-COVERAGE_MISSING_WEIGHT_PENALTY = 30.0
 
 # How the CP-SAT generation objective relates to each quality metric.
 OPTIMIZER_ALIGNMENT = {
     "course_distribution": {
         "level": "direct",
-        "objective": "Adds a small penalty when repeated classes of the same course are closer together than ideal, so they spread across the week.",
+        "objective": "Adds a small penalty when repeated classes of the same course and type are closer together than ideal, so they spread across the week.",
     },
     "student_daily_workload_balance": {
         "level": "direct",
@@ -128,7 +127,7 @@ OPTIMIZER_ALIGNMENT = {
     },
     "room_type_suitability": {
         "level": "direct",
-        "objective": "Adds a small penalty when a section uses a room that is not a section room. Rooms used and room usage are for information only and are not optimized.",
+        "objective": "Adds a small penalty when a section uses a room that is not a SECTION room. Lectures and labs must match their room type by rule. Rooms used and room usage are for information only and are not optimized.",
     },
 }
 
@@ -295,10 +294,11 @@ def _aggregate_categories(
     """Aggregate metrics inside each perspective, then across perspectives.
 
     Not-applicable metrics are excluded and the remaining metrics in their
-    perspective are reweighted by their nominal weights. A perspective with
-    an incomplete metric or no applicable metric prevents an overall score.
-    The overall score is capped when metrics are unmeasured so missing data
-    cannot produce a perfect score.
+    perspective share its weight by their nominal weights. A perspective with
+    an incomplete metric or no applicable metric prevents an overall score,
+    so missing data never produces a perfect score. Complete measures are
+    weighted by their effective share of the area, so the overall score is a
+    weighted average of the available measurements.
     """
     metric_weights = metric_weights or METRIC_WEIGHTS
     categories: dict[str, Any] = {}
@@ -391,12 +391,8 @@ def _aggregate_categories(
     weighted_score = sum(
         score * weight for score, weight in category_scores
     ) / sum(STAKEHOLDER_WEIGHTS.values())
-    ceiling = _bounded_score(
-        100.0 - COVERAGE_MISSING_WEIGHT_PENALTY * missing_overall_weight
-    )
-    coverage["score_ceiling"] = round(ceiling, 1)
-    overall = min(weighted_score, ceiling)
-    return overall, categories, coverage
+    coverage["score_ceiling"] = 100.0
+    return weighted_score, categories, coverage
 
 
 def _validate_hard_constraints(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -790,6 +786,16 @@ def calculate_timetable_quality(
 
     session_ids = sorted({int(session["session_id"]) for session in sessions})
     snapshot = load_timetable_snapshot(connection, session_ids=session_ids)
+    return calculate_quality_from_snapshot(snapshot)
+
+
+def calculate_quality_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Calculate the quality assessment from one normalized snapshot.
+
+    This is pure: it does not read the database. Diagnostics use it to compare
+    a timetable before and after a proposed move with the same formulas as the
+    saved timetable assessment.
+    """
     valid_sessions = [
         session for session in snapshot["sessions"] if not session["invalid_slot"]
     ]
@@ -917,12 +923,12 @@ def calculate_timetable_quality(
             metric_results["course_distribution"] = _metric(
                 score_value,
                 "complete",
-                "Measures how evenly each student group's repeated classes of the same course and type are spread across the week. A score of 100 means every gap between classes equals the ideal gap for that number of classes per week. Groups with more students count more. Courses with one class per week are skipped, not scored 100. Items below 95 are listed.",
+                "Measures how evenly each student group's repeated classes of the same course and type are spread across the week. Each repeated class set is scored from 0 to 100 and weighted by the group's student count. A score of 100 means every start-to-start gap equals the ideal gap of one week divided by the number of classes per week. Courses with one class per week are skipped, not scored 100. Sets below 95 are listed.",
             )
             metric_details["course_distribution"] = {
-                "title": f"{len(affected_streams)} course(s) are not evenly spread across the week",
-                "what_is_wrong": "Repeated classes of the same course and type are close together or leave long gaps across the week.",
-                "evidence": f"Checked {len(stream_scores)} course and type pairs with two or more classes per week; {len(affected_streams)} score below 95. {single_meeting_streams} pair(s) with one class per week were skipped.",
+                "title": f"{len(affected_streams)} repeated class set(s) are not spread evenly across the week",
+                "what_is_wrong": "Repeated classes of the same course and type for a student group are close together or leave long gaps across the week.",
+                "evidence": f"Checked {len(stream_scores)} student group, course, and class type sets with two or more classes per week; {len(affected_streams)} score below 95. {single_meeting_streams} set(s) with one class per week were skipped.",
                 "where": "See the affected student groups and classes below.",
                 "who_affected": f"{len({item['group'] for item in affected_streams})} student group(s) and their repeated classes.",
                 "why_it_happens": "Repeated classes are placed close together or far apart. Spacing is one of several goals the builder balances, along with fewer gaps, room fit, and required rules for student groups.",
@@ -1143,7 +1149,7 @@ def calculate_timetable_quality(
             metric_results["student_attendance_days"] = _metric(
                 score_value,
                 "complete",
-                "Scores days on campus with the formula 100 × 0.85^(days−1): one day on campus is 100, two are 85, three are 72.2, and five are 52.2. Only days with at least one in-person class count. Groups with more students count more. Days with only online classes do not count as days on campus.",
+                "Scores days on campus with the formula 100 × 0.85^(days−1): one day on campus is 100, two are 85, three are 72.2, and five are 52.2. Only days with at least one in-person class count. Groups with more students count more. Days with only online classes do not count as days on campus. Groups with only online classes are skipped.",
             )
             metric_details["student_attendance_days"] = {
                 "title": f"{len(affected_attendance)} student group(s) come to campus on three or more days",
@@ -1403,7 +1409,7 @@ def calculate_timetable_quality(
             "No in-person classes were scheduled, so room type match does not apply.",
         )
         metric_details["room_type_suitability"] = {
-            "title": "Right room type cannot be measured",
+            "title": "Room suitability cannot be measured",
             "evidence": "The timetable has no in-person classes.",
         }
     elif invalid_core_data:
@@ -1459,7 +1465,7 @@ def calculate_timetable_quality(
                 "No in-person class has a known class type, so room type match cannot be measured.",
             )
             metric_details["room_type_suitability"] = {
-                "title": "Right room type cannot be measured",
+                "title": "Room suitability cannot be measured",
                 "evidence": "No in-person class has a known lecture, section, or lab type.",
             }
         else:
@@ -1470,20 +1476,20 @@ def calculate_timetable_quality(
             metric_results["room_type_suitability"] = _metric(
                 score_value,
                 "complete",
-                "Share of in-person class minutes placed in the room type that suits the class: lecture→LECTURE, lab→LAB, section→SECTION. Longer classes count more. Required rules make lectures and labs match, and allow sections in any room. A section in another room type is valid but scores lower because it uses a specialized room.",
+                "Share of in-person class minutes with a known class type (lecture, section, or lab) placed in the preferred room type: lecture→LECTURE, lab→LAB, section→SECTION. Longer classes count more. Required rules require LECTURE and LAB rooms for lectures and labs. Sections may use any room type, but a SECTION room is preferred. Classes with an unknown class type are skipped. Room use and room usage are not part of this score.",
             )
             metric_details["room_type_suitability"] = {
-                "title": f"{len(room_type_affected)} in-person class(es) are not in the best room type",
-                "what_is_wrong": "Some in-person classes use a room type other than the best type for their class.",
-                "evidence": f"{score_value:.1f}% of in-person class minutes use the best room type (lecture→LECTURE, lab→LAB, section→SECTION); {len(room_type_affected)} class(es) differ.",
-                "where": "See the affected classes, rooms, and best room types below.",
-                "who_affected": "University room use and the students in the affected classes.",
-                "why_it_happens": "Sections may use any room type, and room type match is one of several goals the builder balances. Room availability and other goals can push sections into other room types.",
+                "title": f"{len(room_type_affected)} in-person class(es) are not in the preferred room type",
+                "what_is_wrong": "Some in-person classes use a room type other than the preferred type for their class.",
+                "evidence": f"{score_value:.1f}% of in-person class minutes use the preferred room type (lecture→LECTURE, lab→LAB, section→SECTION); {len(room_type_affected)} class(es) differ.",
+                "where": "See the affected classes, rooms, and preferred room types below.",
+                "who_affected": "The students in the affected classes and the rooms they use.",
+                "why_it_happens": "Sections may use any room type, and matching every class to its preferred room type is one of several goals the builder balances. Room availability and other goals can put sections in other room types. A lecture or lab in the wrong room type is also a required-rule violation.",
                 "recommendation": "Prefer SECTION rooms for sections, LECTURE rooms for lectures, and LAB rooms for labs when a matching room is free.",
                 "affected": room_type_affected,
             }
 
-    # Room coverage and room-time utilization are descriptive, not scored.
+    # Rooms used and room usage are descriptive, not scored.
     resource_indicators = room_resource_summary(snapshot)
 
     if invalid_core_data:
@@ -1545,11 +1551,11 @@ def calculate_timetable_quality(
         "Instructor scores cover instructors with classes only. Instructor availability is limited to the stored Friday-available flag. Preferred teaching days and campus locations are not stored, so travel between locations cannot be checked.",
         "In-person lectures taught by Friday-available instructors on Friday or Saturday also use the next period on that day. Online lectures do not use a second period.",
         "Room capacity and room fit are required rules only. Capacity is checked in the rule check and is not part of the quality score, quality checks, or quality suggestions.",
-        "Room type match treats SECTION as the best type for sections, although the required rule allows sections in any room type. A lecture or lab in the wrong room type is also a rule violation.",
-        "Rooms used and room usage are for information only. They do not change the quality score, and using more rooms is not treated as a weakness.",
-        "A room move is suggested only when a move in the same period frees a room used by one class, keeps student and instructor timetables the same, passes the rule check, and does not lower room type match. Room calendars are not stored, so room usage assumes every room is free in every defined period.",
+        "Room type suitability treats a SECTION room as the preferred type for sections, although the required rule allows sections in any room type. A lecture or lab in the wrong room type is also a rule violation. Room type suitability counts in-person class minutes with a known class type and weighs longer classes more.",
+        "Rooms used and room usage are for information only. They do not change the quality score, and using more rooms is not treated as a weakness. Room usage is occupied room minutes divided by all available rooms multiplied by all defined weekly period minutes. Unused room time is not automatically a scheduling problem. Room suitability and room usage measure different things.",
+        "A room move is suggested only when a move in the same period puts a class in its preferred room type, keeps student and instructor timetables the same, meets room capacity, and passes the rule check. It is not suggested to raise room usage. Room calendars are not stored, so room usage assumes every room is free in every defined period.",
         "The rule check looks at clashes, room fit and type, daily class limits, limits on days on campus, the student no-gap rule, the minimum daily course rule, Friday eligibility, the two-period rule for seconded lectures, and the online room rule. Rule violations hide the overall score. They are never traded for quality points.",
-        "Missing metrics are skipped in their area average and lower the highest possible overall score by 30 points times their share of the overall weight, so missing data cannot give a perfect score.",
+        "A quality measure that does not apply is skipped and the other measures in its area share its weight by their nominal weights. The overall score is the weighted average of the completed areas using those effective shares. If a quality measure cannot be checked because data is missing or not valid, the overall score is not shown.",
         "The quality score describes the saved timetable. It does not prove that the timetable is valid or that no better timetable exists. Scheduling rules are checked separately from quality.",
     ]
     if unassigned_sessions:
@@ -1559,7 +1565,7 @@ def calculate_timetable_quality(
     assumptions.extend(snapshot["data_issues"])
 
     methodology = {
-        "version": "4.0",
+        "version": "4.1",
         "perspective_weights": STAKEHOLDER_WEIGHTS,
         "metric_weights": METRIC_WEIGHTS,
         "rating_bands": [
@@ -1572,21 +1578,20 @@ def calculate_timetable_quality(
             "campus_day_decay_per_extra_day": CAMPUS_DAY_DECAY,
             "instructor_teaching_day_penalty": TEACHING_DAY_PENALTY,
             "quality_finding_threshold": 95.0,
-            "missing_data_ceiling_penalty_points": COVERAGE_MISSING_WEIGHT_PENALTY,
         },
         "optimizer_alignment": OPTIMIZER_ALIGNMENT,
         "descriptive_indicators": {
             "room_coverage": {
                 "scored": False,
-                "why": "Counts the rooms used. Using more rooms can be fine when it gives students and instructors better timetables.",
+                "why": "Counts how many available rooms have at least one scheduled class. It is not scored. Using all rooms can be fine when it gives students and instructors better timetables.",
             },
             "room_time_utilization": {
                 "scored": False,
-                "why": "Depends on how many rooms are opened and is not a problem by itself. It is shown for information only.",
+                "why": "Occupied room minutes divided by all rooms multiplied by all defined weekly period minutes. It is shown for information only. Unused room time is not automatically a scheduling problem.",
             },
             "avoidable_resource_fragmentation": {
                 "scored": False,
-                "diagnosis": "Shown only when a move in the same period frees a room used by one class without hurting students, instructors, required rules, or room type match.",
+                "diagnosis": "Legacy key. Shown only when a move in the same period puts a class in its preferred room type, keeps student and instructor timetables the same, meets room capacity, and passes the required rules. It is not based on room usage.",
             },
         },
         "coverage": coverage_info,
@@ -1608,11 +1613,13 @@ def calculate_timetable_quality(
         "assumptions": assumptions,
         "description": (
             "A quality score across student experience (35%), instructor "
-            "experience (30%), and university room type match (35%). Each "
-            "area has weighted metrics scored from 0 to 100. Rooms used and "
+            "experience (30%), and room suitability (35%). Each "
+            "area has weighted quality measures scored from 0 to 100. Rooms used and "
             "room usage are shown separately for information and do not change the score. "
-            "Scheduling rules are checked separately, and the score is hidden when a rule "
-            "is broken. The score does not prove that the timetable is valid or that no better "
-            "timetable exists."
+            "Room suitability measures whether classes are assigned to suitable room types. "
+            "It does not measure how frequently rooms are used or how much room time is "
+            "occupied. Scheduling rules are checked separately, and the score is hidden "
+            "when a rule is broken. The score does not prove that the timetable is valid "
+            "or that no better timetable exists."
         ),
     }

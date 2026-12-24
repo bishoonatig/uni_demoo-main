@@ -411,14 +411,16 @@ def load_timetable_snapshot(
 def room_resource_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Describe room coverage and room-time use without scoring them.
 
-    Room coverage and room-time utilization are descriptive. Using more rooms
-    can be a reasonable result of better student and instructor schedules, so
-    neither value is scored or treated as a quality weakness by itself.
+    Rooms Used is descriptive. Room Usage is the share of all available room
+    time (all rooms multiplied by all defined period minutes in the week)
+    occupied by scheduled in-person classes. Neither value is scored or
+    treated as a quality weakness by itself. Room Suitability is scored
+    separately from room type data.
     """
     note = (
         "Rooms used and room usage are for information only. "
-        "They do not change the quality score. Using more rooms can be "
-        "fine when it gives students and instructors better timetables."
+        "They do not change the quality score. Unused room time is not a "
+        "scheduling problem by itself."
     )
     if snapshot.get("invalid_core_data"):
         return {
@@ -433,18 +435,23 @@ def room_resource_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
     rooms = snapshot["rooms"]
     sessions = snapshot["sessions"]
     slots_by_day = snapshot["slots_by_day"]
+    room_ids = {room["id"] for room in rooms}
     physical = [
         session
         for session in sessions
         if not session["online"] and not session["invalid_slot"]
     ]
-    usable = [session for session in physical if session["room_id"] is not None]
-    used_room_ids = {session["room_id"] for session in usable}
+    assigned = [session for session in physical if session["room_id"] in room_ids]
+    unassigned_room_sessions = len(physical) - len(assigned)
+    used_room_ids = {session["room_id"] for session in assigned}
     total_rooms = len(rooms)
     coverage_percent = (
         100.0 * len(used_room_ids) / total_rooms if total_rooms else None
     )
 
+    defined_week_minutes = sum(
+        slot["duration"] for day_slots in slots_by_day.values() for slot in day_slots
+    )
     active_days = sorted(
         {session["day"] for session in physical if session["day"] is not None}
     )
@@ -453,23 +460,27 @@ def room_resource_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
         for day in active_days
         for slot in slots_by_day.get(day, [])
     )
-    occupied_minutes = sum(session["duration"] for session in usable)
-    available_minutes = len(used_room_ids) * active_day_minutes
+    occupied_minutes = sum(session["duration"] for session in assigned)
+    available_minutes = total_rooms * defined_week_minutes
     utilization_available = bool(
-        usable and active_days and active_day_minutes > 0 and available_minutes > 0
+        assigned
+        and unassigned_room_sessions == 0
+        and total_rooms > 0
+        and defined_week_minutes > 0
+        and available_minutes > 0
     )
 
     room_occupied_minutes: dict[int, int] = defaultdict(int)
     room_session_counts: dict[int, int] = defaultdict(int)
-    for session in usable:
+    for session in assigned:
         room_occupied_minutes[session["room_id"]] += session["duration"]
         room_session_counts[session["room_id"]] += 1
     per_room: list[dict[str, Any]] = []
     for room in rooms:
         used_minutes = room_occupied_minutes.get(room["id"], 0)
         utilization = (
-            100.0 * used_minutes / active_day_minutes
-            if active_day_minutes > 0
+            100.0 * used_minutes / defined_week_minutes
+            if defined_week_minutes > 0
             else 0.0
         )
         per_room.append(
@@ -478,6 +489,7 @@ def room_resource_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "room_type": room["room_type"],
                 "occupied_minutes": used_minutes,
                 "active_day_minutes": active_day_minutes,
+                "available_minutes": defined_week_minutes,
                 "utilization_percent": round(utilization, 1),
                 "sessions": room_session_counts.get(room["id"], 0),
                 "in_use": used_minutes > 0,
@@ -494,8 +506,8 @@ def room_resource_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
         ),
         "scored": False,
         "interpretation": (
-            "Counts how many rooms are used. It is not scored. "
-            "Using all rooms can be fine."
+            "Counts how many available rooms have at least one scheduled class. "
+            "It is descriptive and not scored. Using all rooms can be fine."
         ),
     }
     if utilization_available:
@@ -505,15 +517,19 @@ def room_resource_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
             "utilization_percent": round(utilization_percent, 1),
             "occupied_room_minutes": occupied_minutes,
             "measured_room_minutes": available_minutes,
+            "defined_week_minutes": defined_week_minutes,
+            "rooms_available": total_rooms,
             "active_in_person_days": len(active_days),
             "active_day_defined_minutes": active_day_minutes,
             "rooms_used": len(used_room_ids),
+            "unassigned_in_person_sessions": unassigned_room_sessions,
             "scored": False,
             "interpretation": (
-                "Room minutes used divided by (rooms used × "
-                "period minutes on days with in-person classes). It is "
-                "for information only. A low value can be fine when using "
-                "more rooms gives students and instructors better timetables."
+                "Occupied room minutes divided by all rooms multiplied by "
+                "all defined period minutes in the week. Room calendars are "
+                "not stored, so every room is treated as available in every "
+                "defined period. It is for information only, and unused room "
+                "time is not a scheduling problem by itself."
             ),
         }
     else:
@@ -522,13 +538,16 @@ def room_resource_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
             "utilization_percent": None,
             "occupied_room_minutes": occupied_minutes,
             "measured_room_minutes": None,
+            "defined_week_minutes": defined_week_minutes,
+            "rooms_available": total_rooms,
             "active_in_person_days": len(active_days),
             "active_day_defined_minutes": active_day_minutes,
             "rooms_used": len(used_room_ids),
+            "unassigned_in_person_sessions": unassigned_room_sessions,
             "scored": False,
             "interpretation": (
-                "Room usage cannot be measured without assigned "
-                "rooms and valid periods on days with in-person classes."
+                "Room usage cannot be measured when an in-person class has "
+                "no valid room or when no valid rooms and periods are defined."
             ),
         }
     return {

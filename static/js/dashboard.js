@@ -6,7 +6,7 @@ import { emptyState, badge, iconSpan } from "./ui.js";
 const CATEGORY_LABELS = {
   students: "Student",
   instructors: "Instructor",
-  university: "University"
+  university: "Room Suitability"
 };
 const CATEGORY_ORDER = ["students", "instructors", "university"];
 

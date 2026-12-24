@@ -2,7 +2,7 @@
 
 This document describes the redesigned quality score and diagnosis system used by the AAST Campus Timetable Generator. It uses an eight-metric scored assessment, separate hard-constraint verification, evidence-based diagnosis, and a CP-SAT objective that follows the same quality philosophy.
 
-**Two resource ideas are not scored:** room capacity and room-time utilization. Room capacity and room fit are verified as hard constraints only. Room coverage and room-time utilization are descriptive indicators. Using all rooms is not inherently bad.
+**Two room measures are not scored:** room capacity and room usage. Room capacity and room fit are verified as hard constraints only. Rooms Used and Room Usage are descriptive statistics. Using all rooms is not inherently bad, unused room time is not automatically a scheduling problem, and using fewer rooms is not automatically better.
 
 ## 1. Problems with the previous methodology
 
@@ -10,7 +10,7 @@ This document describes the redesigned quality score and diagnosis system used b
 - **Misleading perfect scores.** A course with one weekly meeting scored 100 for "course distribution" because its cyclic gap had zero variance. A cohort or instructor active on one day scored 100 for balance or attendance. Missing variation was treated as excellence.
 - **Perverse instructor metric.** "Teaching-day distribution" scored 100 for one teaching day and 0 for teaching all seven defined days. A normal five-day timetable scored 33.3.
 - **Room capacity in the score.** Seat occupancy rewards room size and input size, not timetable quality. Capacity is now a hard constraint only.
-- **Room-time utilization penalty.** Dividing by the number of rooms opened treats every extra room as a defect. Using more rooms can be reasonable when it gives students and instructors better schedules. Room coverage and room-time utilization are now descriptive, not scored.
+- **Room usage penalty.** Dividing by the number of rooms opened treats every extra room as a defect. Using more rooms can be reasonable when it gives students and instructors better schedules. Rooms Used and Room Usage are now descriptive, not scored.
 - **Wrong unit for student experience.** The old student metric did not measure daily load, campus days, daily intensity, or repeated-course spacing against an ideal interval.
 - **Duplicated and generic diagnostics.** Old findings repeated similar statements and gave generic advice without naming affected entities.
 - **Feasibility was not checked.** A timetable could break hard rules and still receive a quality percentage with one incomplete metric.
@@ -24,7 +24,7 @@ Three perspectives cover the people and operations affected by a timetable:
 |---|---:|---|
 | Students | 35% | Daily workload balance, workload intensity, campus attendance days, and spacing of repeated course meetings. Students are the largest affected group and attend every session of their cohort. |
 | Instructors | 30% | Daily teaching balance, schedule compactness, and number of teaching days. These affect teaching quality, preparation time, and staff retention. |
-| University | 35% | Room-type suitability: whether sessions use the room type intended for their activity. This protects specialized lecture, lab, and section rooms. Room coverage and room-time utilization are descriptive and not scored. |
+| Room Suitability (API key `university`) | 35% | Room-type suitability: whether sessions use the suitable room type for their activity. This score measures whether classes are assigned to suitable room types. It does not measure how frequently rooms are used or how much room time is occupied. Rooms Used and Room Usage are descriptive and not scored. |
 
 Weights inside each perspective sum to 100:
 
@@ -37,15 +37,15 @@ Weights inside each perspective sum to 100:
 | Instructors | Instructor daily workload balance | 30% | Uneven teaching load between days affects preparation and fatigue. |
 | Instructors | Instructor schedule compactness | 45% | Idle gaps force instructors to wait on campus. This is the instructor inconvenience most directly reduced by moving sessions. |
 | Instructors | Instructor teaching-day load | 25% | More teaching days reduce focus and preparation time, but the metric overlaps partly with compactness and balance. |
-| University | Room type suitability | 100% | It is the only defensible scored operational metric left after capacity and room-time utilization were removed from scoring. |
+| Room Suitability | Room type suitability | 100% | It is the only defensible scored operational metric left after capacity and room usage were removed from scoring. |
 
-Stakeholder weights remain 35 / 30 / 35. The university perspective now has one scored metric instead of two because room-time utilization should not penalize opening more rooms. The change removes the old utilization penalty; it does not change the underlying timetable.
+Stakeholder weights remain 35 / 30 / 35. The Room Suitability perspective has one scored metric. Room usage does not penalize opening more rooms or leaving room time unused.
 
 ## 3. Scored metric definitions
 
 All scores use a bounded 0–100 scale. Higher is better. A score of 100 means the best result the data can justify, not perfect feasibility or global optimality.
 
-### 3.1 Course meeting spacing (students, 30%)
+### 3.1 Even spread of repeated classes (students, 30%)
 
 - **What it measures:** How evenly repeated meetings of the same course and activity are spread across the week for each cohort.
 - **Formula:** For each cohort/course/activity stream with `k ≥ 2` meetings, cyclic start-to-start gaps `g_i` in minutes with `W = 10080` (7 days):
@@ -109,54 +109,52 @@ All scores use a bounded 0–100 scale. Higher is better. A score of 100 means t
 - **Edge cases:** Unassigned sessions excluded; no assigned instructors → `not_applicable`.
 - **Optimizer:** Direct penalty for each instructor-day presence.
 
-### 3.8 Room type suitability (university, 100%)
+### 3.8 Room type suitability (Room Suitability, 100% of area, 35% overall)
 
-- **What it measures:** Whether in-person sessions use the room type intended for their activity.
-- **Formula:** `100 × Σ(duration of matching sessions) ÷ Σ(duration of in-person lecture/section/lab sessions)`. Preferred matches: lecture → LECTURE, lab → LAB, section → SECTION.
+- **What it measures:** Whether in-person sessions use the preferred room type for their activity. This score measures whether classes are assigned to suitable room types. It does not measure how frequently rooms are used or how much room time is occupied.
+- **Formula:** `100 × Σ(duration of matching sessions) ÷ Σ(duration of in-person sessions with a known lecture/section/lab type)`. Preferred matches: lecture → LECTURE, lab → LAB, section → SECTION.
 - **Inputs:** Activity type, room type, duration for in-person sessions.
 - **Normalization:** 100 = all in-person teaching minutes use the preferred room type; 50 = half do.
-- **Interpretation:** Hard rules require lecture and lab rooms to match; sections may legally use any room, but a section in a lecture or lab room scores lower.
+- **Interpretation:** Hard rules require lecture and lab rooms to match; sections may legally use any room, but a SECTION room is preferred, so a section in a lecture or lab room scores lower.
 - **Edge cases:** Missing room or room type → `incomplete`; no recognized activity or no in-person sessions → `not_applicable`.
-- **Optimizer:** Direct penalty when a section uses a non-section room type. Room capacity is never part of the formula.
+- **Optimizer:** Direct penalty when a section uses a non-SECTION room type. Room capacity, rooms used, and room usage are never part of the formula.
 
-## 4. Descriptive resource indicators and avoidable fragmentation
+## 4. Descriptive room measurements and room-type move options
 
-These items are shown for information and diagnosis. They are **not scored** and do not change the overall, perspective, or metric score.
+These room values are shown for information and diagnosis. Rooms Used and Room Usage are **not scored** and do not change the overall, perspective, or metric score. Room Suitability is the scored perspective in section 3.8.
 
-### 4.1 Room coverage
+### 4.1 Rooms Used (room coverage)
 
 - **Definition:** `rooms_used`, `total_rooms`, and `coverage_percent = 100 × rooms_used ÷ total_rooms`.
-- **Meaning:** How many available rooms are used at least once.
+- **Meaning:** Shows how many available rooms have at least one scheduled class.
 - **Policy:** Not a quality weakness by itself. Using all rooms, or using very few rooms, is not automatically good or bad. It is not optimized by the scheduler.
 
-### 4.2 Room-time utilization
+### 4.2 Room Usage
 
-- **Definition:** `100 × occupied room-minutes ÷ (distinct rooms used × defined slot-minutes on days that have at least one in-person session)`.
-- **Inputs:** In-person sessions with room id, duration, day; defined slots; rooms used. Room capacity is never read.
-- **Meaning:** How full the opened room-time is. It changes when the number of rooms used changes, even if the timetable's student and instructor quality does not change.
-- **Policy:** Descriptive only. A low value is not an automatic weakness. The system assumes rooms are available in every defined slot because no room calendar is stored.
+- **Definition:** `100 × occupied room-minutes ÷ (all rooms × all defined weekly slot-minutes)`.
+- **Inputs:** In-person sessions with a valid room, duration, day; all defined slots; all rooms. Room capacity is never read. Room calendars are not stored, so every room is assumed available in every defined period.
+- **Meaning:** Shows the percentage of available room time occupied by scheduled in-person classes. All rooms and all defined weekly periods are in the denominator, including unused rooms and unused periods.
+- **Policy:** Descriptive only, not scored. Unused room time is not automatically a scheduling problem, and using fewer rooms is not automatically better. If any in-person class has no valid room, room usage is marked unavailable instead of reporting a misleading value.
 
-### 4.3 Avoidable resource fragmentation (diagnostic opportunity only)
+### 4.3 Room type move option (diagnostic opportunity only)
 
-A room consolidation is recommended only when all of these conditions hold:
+A room move is recommended only when all of these conditions hold:
 
-1. A room hosts only one session in the whole timetable, so moving that session releases the room.
-2. Another room that is already used is free at the same day and period.
-3. The target room fits hard room capacity and activity-type rules.
-4. The move does not lower room-type suitability (it may improve it).
-5. The move keeps the same day, period, instructor, and student groups, so student and instructor schedules do not change.
+1. The class is not in its preferred room type: lecture → LECTURE, lab → LAB, section → SECTION.
+2. A free room of the preferred room type is available at the same day and period and has enough seats for the class.
+3. The move keeps the same day, period, instructor, and student groups, so student and instructor schedules do not change.
+4. All required scheduling rules, including room capacity and room type rules, still pass.
 
-Moves are screened in a deterministic sequence. After each accepted move, room usage and room intervals are updated. This prevents cyclic swaps where two moves look good alone but cancel each other. Candidates are rejected when the target room is too small, busy at that period, not already used, or of a worse room type. The finding reports the exact session, source and target room, unchanged schedules, hard checks, and the descriptive utilization change. It states that the move does not directly change the quality score, and it must be confirmed in the editor because room calendars are not stored.
+Moves are screened in a deterministic sequence. After each accepted move, room intervals are updated so two classes never move into the same room at the same time. The finding reports the exact session, source and target room, unchanged schedules, hard checks, and the calculated change in Room Suitability. It does not recommend a move to raise room usage or to reduce the number of rooms used. The moves must be confirmed in the editor because room calendars are not stored.
 
 ## 5. Missing data and aggregation
 
 The scoring code uses three metric statuses: `complete`, `not_applicable`, and `incomplete`.
 
-1. **Not-applicable metric:** Its weight is removed and remaining metrics in the perspective are reweighted by nominal weights. The API reports `reweighted`, `not_applicable_metrics`, and `effective_metric_weights`.
+1. **Not-applicable metric:** It is excluded and the remaining metrics in the perspective share its weight by their nominal weights. The API reports `reweighted`, `not_applicable_metrics`, and `effective_metric_weights`. Effective weights sum to 100 inside every complete perspective.
 2. **Incomplete metric:** The perspective becomes incomplete and the overall score is withheld (`status: "incomplete"`).
-3. **All metrics in a perspective not applicable:** That perspective is `not_applicable` and the overall score is withheld. Since university has only room type suitability, a timetable with no in-person sessions with recognized activity withholds the overall score.
-4. **Missing-data ceiling:** `ceiling = 100 − 30 × (unmeasured overall weight share)`. The overall score is `min(weighted average, ceiling)`. For example, 10.5% unmeasured weight produces a ceiling of 96.85.
-5. **Overall aggregation:** weighted average of the three perspective scores, capped by the ceiling. Rating bands: Excellent ≥ 85, Good ≥ 70, Acceptable ≥ 55, Poor < 55. Withheld score → "Not rated".
+3. **All metrics in a perspective not applicable:** That perspective is `not_applicable` and the overall score is withheld. Since Room Suitability has only room type suitability, a timetable with no in-person sessions with recognized activity withholds the overall score.
+4. **Overall aggregation:** weighted average of the three perspective scores using 35 / 30 / 35, with effective metric weights inside each area. No extra ceiling is applied for metrics that do not apply, because they are excluded from the scored measurements and the overall score stays a weighted average of the available measurements. The API still reports `methodology.coverage.unmeasured_weight_percent` for transparency and `score_ceiling: 100.0` when all areas are complete (or `null` when a score is withheld). Rating bands: Excellent ≥ 85, Good ≥ 70, Acceptable ≥ 55, Poor < 55. Withheld score → "Not rated".
 
 Invalid session or time-slot data (`invalid_core_data`) marks every scored metric incomplete and withholds all scores. Descriptive resource indicators are then marked unavailable.
 
@@ -187,17 +185,17 @@ One finding is created for each scored metric below `QUALITY_FINDING_THRESHOLD =
 - `key`, `type` (`measured_weakness` or `incomplete_data`), `category`, `severity` (`critical`, `high`, `medium`, `low`);
 - `what_is_wrong`, `evidence`, `where`, `who_affected`, `why_it_happens` (likely cause, not proven fact), `recommendation`, `expected_benefit`;
 - `affected`: structured affected entities with details;
-- `potential_overall_points`: theoretical maximum `perspective weight × metric weight × (100 − score)`, assuming other metrics stay fixed. It is a ceiling, not a guaranteed or predicted gain.
+- `potential_overall_points`: theoretical maximum `perspective weight × effective metric share × (100 − score)`, assuming other measures stay fixed. The effective share comes from `effective_metric_weights`, so it reflects weight shared with other measures when one measure in the area does not apply. It is a ceiling, not a guaranteed or predicted gain; the sum across findings equals the maximum remaining gain in the scored measures.
 
-Severity: critical < 50, high < 70, medium < 85, low < 95. Incomplete data is always critical. Findings are sorted by expected overall gain and severity. Room-time utilization has no quality finding because it is not scored.
+Severity: critical < 50, high < 65, medium < 80, low < 95. Incomplete data is always critical. Findings are sorted by expected overall gain and severity. Room usage has no quality finding because it is not scored.
 
 ### 7.2 Opportunities and suspected bottlenecks (`analyze_timetable_bottlenecks`)
 
-- **Instructor gap opportunity (`type: opportunity`):** Instructor-days with idle gaps where a session on another day of the same instructor has a screened alternative inside the gap that reduces total idle time.
-- **Avoidable resource fragmentation (`type: opportunity`, `related_metric: None`):** Optional single-session room release that meets all five conditions in section 4.3. The finding clearly says it is not a quality weakness and does not change the score.
+- **Instructor gap opportunity (`type: opportunity`):** Instructor-days with idle gaps where a session on another day of the same instructor has a screened alternative inside the gap that reduces total idle time. Every candidate move is also checked with the real quality formulas before and after (`calculate_quality_from_snapshot` on a moved copy of the snapshot). It compares the overall score, student experience, instructor experience, and the seven student/instructor measures: student daily balance, student daily intensity, student attendance days, course meeting spacing, instructor daily balance, instructor compactness, and instructor teaching days. A move is rejected if it fails a hard rule, lowers overall quality, lowers any student measure or student experience, or lowers instructor experience. Each listed move includes `quality_before`, `quality_after`, `quality_changes`, and the overall, student, and instructor changes. Rejected moves are counted in `gap_move_screening.rejected_moves` with `rejection_reasons`. Moves are sorted by instructor benefit, then overall benefit, then idle time reduced.
+- **Room type move option (`key: avoidable_resource_fragmentation`, `type: opportunity`, `related_metric: room_type_suitability`):** Optional same-period room move that meets all conditions in section 4.3. The key is kept for API compatibility. The finding states that it is a checked move option for Suitable Room Type, not a separate weakness, and reports the calculated Room Suitability gain.
 - **Low scheduling flexibility (`type: suspected_constraint`):** Sessions with at most one checked alternative period, with observed blockers. Blockers are facts about failed candidate checks, not proven root causes.
 - **Flexibility summary:** total sessions, constrained-session count, average direct alternatives, blocker counts.
-- **Resource indicators:** the same descriptive room coverage and room-time utilization summary returned by the quality assessment.
+- **Resource indicators:** the same descriptive Rooms Used and Room Usage summary returned by the quality assessment.
 
 Every screened candidate is a preliminary conflict-screened alternative, not a full-scheduler-verified move. Moves are checked one at a time or in a recorded sequence and can interact; re-assess after each change.
 
@@ -220,11 +218,11 @@ Recommendations are data-based and name affected items where possible:
 - reorganize room type usage using only activity type and room type, never room capacity;
 - review listed constrained sessions and blockers before relaxing a structural limit.
 
-A room consolidation is recommended only with the overall-safe evidence in section 4.3. The system does not suggest moving rooms just to raise utilization. Recommendations were screened against direct rules and consider effects on students and instructors. Expected score changes are always theoretical ceilings, not predicted improvements. There are no capacity-based recommendations.
+A room type move is recommended only with the overall-safe evidence in section 4.3. The system does not suggest moving rooms just to raise room usage, fill empty rooms, or use fewer rooms. Gap-filling moves are rejected when they lower overall quality, lower student experience, or lower instructor experience, and each listed move reports actual before-and-after metrics from the existing formulas instead of estimated points. Other recommendations were screened against direct rules and consider effects on students and instructors. Expected score changes for quality weaknesses are always theoretical ceilings, not predicted improvements. There are no capacity-based recommendations.
 
 ## 9. Relationship with the CP-SAT optimizer
 
-`timetable_scheduler.py` keeps every hard constraint and adds soft terms for scored quality dimensions. Room capacity remains a hard constraint only. Room coverage and room-time utilization are descriptive and have no optimizer term; the old seat-waste term and global physical-day term were removed.
+`timetable_scheduler.py` keeps every hard constraint and adds soft terms for scored quality dimensions. Room capacity remains a hard constraint only. Rooms Used and Room Usage are descriptive and have no optimizer term; the old seat-waste term and global physical-day term were removed.
 
 There are now two optimization modes that share this CP-SAT model and these hard constraints. **Balanced Optimization** keeps the original weights unchanged and is the default. **Instructor-Focused Optimization** raises instructor compactness, teaching-day, and daily-balance weights, adds instructor overload, long-span, and isolated-day terms, and adds minimax fairness terms for the worst-placed instructor while keeping student guardrail weights. Mode selection is exposed through the API, frontend, and tests; details and measured results are in [OPTIMIZATION_MODES.md](OPTIMIZATION_MODES.md).
 
@@ -251,13 +249,13 @@ Limits:
 
 `static/js/quality.js` and `static/styles.css` render:
 
-- overall score ring, rating, status, coverage ceiling, and hard-constraint badge;
-- three perspective cards with weight, score, status, reweighting note, and strengths;
+- overall score ring, rating, status, a note when measures do not apply, and hard-constraint badge;
+- three perspective cards with weight, score, status, reweighting note, and strengths, with the Room Suitability explanation;
 - confirmed hard-constraint violations in a dedicated card;
 - prioritized quality findings with structured fields and collapsible affected lists;
 - improvement opportunities and bottleneck analysis from `GET /api/schedule/quality-diagnostics`, with loading, error/retry, flexibility summary, and affected entities;
-- a descriptive resource indicators card showing room coverage, room-time utilization, the "not scored" explanation, and a collapsible per-room descriptive list;
-- scored metric cards with score, nominal weight, status, collapsible formula, and affected count;
+- a Room Measurements section with Rooms Used, Room Usage, and Room Suitability cards, the "Room suitability and room usage measure different things" explanation, and a collapsible per-room descriptive list;
+- scored metric cards with score, effective weight, status, collapsible formula, and affected count;
 - collapsible methodology card with formulas, weights, optimizer alignment, descriptive indicator rules, assumptions, and limitations.
 
 The dashboard and schedule progress colors use the same rating thresholds. Manual session edits, swaps, deletes, and generation call `refreshQualityAssessment()`.
@@ -266,7 +264,7 @@ API behavior:
 
 - `GET /api/schedule` still returns `sessions`, `quality`, `scheduled_sessions`, and `is_current`.
 - The quality object keeps `score_percent`, `status`, `rating`, `components`, `stakeholder_categories`, `stakeholder_weights`, `diagnostics`, `weights`, `assumptions`, and `description`, and includes `feasibility`, `resource_indicators`, `data_issues`, and `methodology`.
-- `resource_indicators` contains `room_coverage`, `room_time_utilization`, `per_room`, `scored: false`, and an explanatory note. No capacity values are included.
+- `resource_indicators` contains `room_coverage`, `room_time_utilization` (all rooms × all defined weekly period minutes), `per_room`, `scored: false`, and an explanatory note. No capacity values are included.
 - `GET /api/schedule/quality-diagnostics` still returns findings, flexibility, limitations, and availability, and adds descriptive `resource_indicators`.
 - Removed component keys: `room_capacity_fit` and `room_time_utilization`. The only university component is `room_type_suitability` at 100% of the perspective.
 - No database schema change.
@@ -287,29 +285,30 @@ Files changed:
 - Cohorts are `(academic_term_id, group_number)`. Individual student enrollment is not stored; group size is the cohort weight.
 - Student workload includes online and in-person sessions; campus attendance counts only in-person days.
 - Instructor availability is only the stored `friday_available` flag. Preferred days and campus locations are not stored, so travel between locations cannot be scored.
-- Room availability calendars, equipment, and maintenance blocks are not stored; room-time utilization assumes every room is usable in every defined slot. Room consolidation must be confirmed in the editor.
+- Room availability calendars, equipment, and maintenance blocks are not stored; room usage assumes every room is usable in every defined slot. Room type moves must be confirmed in the editor.
 - Proposed fields not added now: per-student enrollment, instructor preferred days, room availability calendars and equipment, campus locations, and travel times. They would improve future assessment but are not required for this redesign.
 
 ## 12. Tests and validation
 
-`test_quality_diagnostics.py` contains 32 tests covering:
+`test_quality_diagnostics.py` contains 44 tests covering:
 
 - metric formulas, thresholds, boundary values, and pure helper functions;
-- weights summing to 100, exact university weight (`room_type_suitability: 100`), and optimizer alignment having only scored metrics;
+- weights summing to 100, exact room suitability weight (`room_type_suitability: 100`), metric labels, and optimizer alignment having only scored metrics;
 - absence of `room_capacity_fit` and `room_time_utilization` from weights, components, and diagnostics;
-- aggregation, not-applicable reweighting, missing-data ceiling, incomplete metrics, categories with no applicable metric;
+- aggregation, not-applicable reweighting without a score cap, effective metric weights, incomplete metrics, categories with no applicable metric;
 - edge cases: single meeting excluded from spacing, single day excluded from balance, intensity thresholds, room capacity hard violation, invalid slot data, unassigned instructors;
 - hard-constraint separation: Friday eligibility, cohort idle gaps, capacity violation reported only as hard constraint;
 - capacity independence: changing room capacity does not change the soft score or answer metrics;
-- room count independence: opening two rooms instead of one changes descriptive coverage and utilization but leaves the quality score and components unchanged;
+- descriptive room independence: adding an unused room changes Rooms Used and Room Usage but leaves the quality score and components unchanged; room usage includes unused rooms and all defined weekly periods; an in-person class without a room marks room usage unavailable;
 - descriptive indicators marked `scored: false`; no room-time quality finding;
-- diagnosis: prioritization, expected points, incomplete data, affected entities, instructor gap opportunities;
-- fragmentation: safe recommendation with unchanged student/instructor schedules and unchanged/improved room type; skipped when room type worsens or target capacity is insufficient; cyclic swaps limited to one beneficial move; no capacity recommendation;
+- diagnosis: prioritization, expected points using effective area share, incomplete data, affected entities, instructor gap opportunities;
+- gap-filling quality checks: positive instructor effect with neutral student metrics accepted and reported before/after; a move that lowers overall quality, student attendance days, and instructor experience is rejected and counted; pure decision tests cover neutral effect, lower overall quality, student harm, instructor gain at student cost, lower instructor experience, and hard-rule failure;
+- room type moves: verified same-period move with unchanged student/instructor schedules and calculated Room Suitability gain; skipped when no preferred room exists or target capacity is insufficient; sequential screening avoids double-booking a room; no move is based on room usage; no capacity recommendation;
 - optimizer alignment: preferred room type for sections, spacing repeated meetings.
 
 Scheduler tests in `test_timetable_scheduler.py` cover hard constraints, generation behavior, room-type preference, seconded Friday/Saturday rule, and room capacity limits; with `TIMETABLE_SOLVER_WORKERS=1` all 34 pass. The default multi-worker run can show a pre-existing suite-only StopIteration in `test_student_has_no_gaps_and_at_least_two_days_off`; the test passes alone and the failure also exists on the untouched baseline.
 
-Live example (358 sessions, 27 rooms, 42 slots, 40 cohorts): status `complete`, score 85.2 (`Excellent`), feasibility valid. Students 78.4, instructors 82.9, university 94.0; ceiling 96.8 (10.5% unmeasured because all live course streams are single-meeting). Resource indicators: 27 of 27 rooms used (100% coverage) and 36.1% room-time utilization; both are descriptive and not scored. The diagnosis finds one safe consolidation: `EBA0201 Section #4` can move from LAB room `218` to free SECTION room `A-102` at the same Saturday period, with no student or instructor schedule change and improved room-type suitability. The score rise from 73.1 to 85.2 comes from removing the room-time penalty; it is a methodology change, not an improvement in the saved timetable.
+Live example (358 sessions, 27 rooms, 42 slots): status `complete`, score 85.4 (`Excellent`), feasibility valid. Student Experience 77.9, Instructor Experience 77.2, Room Suitability 100.0. One measure (Even Spread of Repeated Classes, 10.5% of overall weight) does not apply because every course series meets once per week; the other measures in Student Experience share its weight (42.9% / 28.6% / 28.6%), and `score_ceiling` is 100.0. Rooms Used: 21 of 27 rooms (77.8%). Room Usage: 31.0% (35,100 occupied room-minutes out of 113,400 available room-minutes across all 27 rooms and all 4,200 defined weekly period-minutes). Room Suitability is 100.0%: all in-person class minutes use the preferred room type. Both room-use values are descriptive and not scored. Six quality findings are reported, with possible overall improvements summing to the remaining 14.6 points (3.4 + 3.0 + 2.3 + 2.1 + 2.0 + 1.8); no room type move is suggested because suitability is already 100%.
 
 Run validation from the project root:
 

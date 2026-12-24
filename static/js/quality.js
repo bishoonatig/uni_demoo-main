@@ -6,7 +6,7 @@ import { toast, emptyState, badge, iconSpan } from "./ui.js";
 const CATEGORY_LABELS = {
   students: "Student Experience",
   instructors: "Instructor Experience",
-  university: "University Resource Efficiency"
+  university: "Room Suitability"
 };
 const CATEGORY_ORDER = ["students", "instructors", "university"];
 const CATEGORY_ICONS = {
@@ -17,7 +17,12 @@ const CATEGORY_ICONS = {
 const CATEGORY_SUBTITLES = {
   students: "Class load, days on campus, and how evenly classes are spread for each student group.",
   instructors: "Daily teaching load, free gaps, and teaching days for each instructor.",
-  university: "How well room types match each class. Room use is shown for information only."
+  university:
+    "How well classes are assigned to suitable room types. It does not measure how many rooms are used or how much room time is occupied."
+};
+const CATEGORY_MEANINGS = {
+  university:
+    "This score measures whether classes are assigned to suitable room types. It does not measure how frequently rooms are used or how much room time is occupied."
 };
 const SEVERITY_LABELS = {
   critical: "Critical",
@@ -53,14 +58,14 @@ const STATUS_LABELS = {
   not_applicable: "Does not apply"
 };
 const METRIC_KEY_LABELS = {
-  course_distribution: "Even Spread of Classes",
+  course_distribution: "Even Spread of Repeated Classes",
   student_daily_workload_balance: "Student Daily Class Balance",
   student_daily_workload_intensity: "Student Daily Class Load",
   student_attendance_days: "Days on Campus",
   instructor_daily_workload_balance: "Instructor Daily Teaching Balance",
   instructor_schedule_compactness: "Fewer Gaps in Instructor Days",
   instructor_teaching_day_distribution: "Instructor Teaching Days",
-  room_type_suitability: "Right Room Type"
+  room_type_suitability: "Suitable Room Type"
 };
 const FIELD_LABELS = {
   instructor: "Instructor",
@@ -101,9 +106,9 @@ const FIELD_LABELS = {
   meeting_count: "Classes per week",
   gaps_between_meetings_hours: "Free time between classes (hours)",
   start_gaps_between_meetings_hours: "Time between class starts (hours)",
-  ideal_start_gap_hours: "Ideal gap between classes (hours)",
+  ideal_start_gap_hours: "Ideal time between class starts (hours)",
   room_type: "Room type",
-  expected_room_type: "Best room type",
+  expected_room_type: "Preferred room type",
   overlap: "Overlap",
   missing_periods: "Free periods",
   attendance_days: "Days on campus",
@@ -124,27 +129,29 @@ const FIELD_LABELS = {
   idle_minutes_reduced: "Free time saved",
   students_unchanged: "Student timetable stays the same",
   instructors_unchanged: "Instructor timetable stays the same",
-  room_type_suitability_effect: "Room type match",
+  room_type_suitability_effect: "Room Suitability effect",
   hard_constraints_screened: "Checks passed",
-  rooms_used_before: "Rooms used now",
-  rooms_used_after: "Rooms used after",
-  room_coverage_before_percent: "Room use now",
-  room_coverage_after_percent: "Room use after",
-  utilization_before_percent: "Room usage now",
-  utilization_after_percent: "Room usage after",
-  utilization_gain_percentage_points: "Room usage gain",
   duration_minutes: "Class length",
   target_score_percent: "Target score",
-  potential_overall_points: "Possible improvement"
+  potential_overall_points: "Possible improvement",
+  quality_before: "Before the move",
+  quality_after: "After the move",
+  quality_changes: "Measured change",
+  overall_score_change: "Overall score change",
+  student_experience_change: "Student experience change",
+  instructor_experience_change: "Instructor experience change",
+  best_overall_score_change: "Best overall score change",
+  best_instructor_experience_change: "Best instructor experience change"
 };
 const AFFECTED_PAGE_SIZE = 6;
 const PREVIEW_COUNT = 3;
 
 const METHOD_NOTES = [
-  "Overall score = 35% Student Experience + 30% Instructor Experience + 35% University Resource Efficiency.",
-  "Each quality measure is scored from 0 to 100. The share of each measure inside its area is shown on its card. The shares in each area add up to 100%.",
-  "If a measure does not apply, it is skipped and the other measures in its area share its weight. If any area is incomplete or has no measure that applies, the overall score is not shown.",
-  "Missing measures lower the highest possible overall score: ceiling = 100 − 30 × (share of the overall weight that cannot be measured). Missing data can never give a perfect score.",
+  "Overall score = 35% Student Experience + 30% Instructor Experience + 35% Room Suitability.",
+  "Each quality measure is scored from 0 to 100. The share of each measure inside its area is shown on its card. The shares of the scored measures in each area add up to 100%.",
+  "If a measure does not apply, it is skipped and the other measures in its area share its weight by their nominal weights. The shares shown on complete measures are the effective shares used in the score. If any measure cannot be checked because data is missing or not valid, the overall score is not shown.",
+  "Room Suitability measures whether classes are assigned to suitable room types. It does not measure how frequently rooms are used or how much room time is occupied.",
+  "Rooms Used and Room Usage are descriptive statistics. They do not change the quality score. Unused room time is not automatically a scheduling problem, and using fewer rooms is not automatically better.",
   "Rating bands: Excellent 85 or more, Good 70 or more, Acceptable 55 or more, Poor under 55.",
   "Scheduling rules are checked separately and are never traded for quality points. Confirmed rule violations hide the overall score.",
   "A course that meets once a week is not scored for even spacing. A timetable with only one active day is not scored for balance across days. Neither counts as perfect.",
@@ -260,8 +267,14 @@ function isEmptyValue(value) {
 function formatScalar(key, value) {
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value !== "number") return polishText(value);
+  if (key.endsWith("_change")) {
+    return `${value > 0 ? "+" : ""}${formatNumber(value)} points`;
+  }
   if (key.includes("percentage_points")) return `${formatNumber(value)} points`;
   if (key.includes("points")) return `${formatNumber(value)} points`;
+  if (key === "overall_score" || key.endsWith("_experience")) {
+    return `${formatNumber(value)}%`;
+  }
   if (key.includes("percent")) return `${formatNumber(value)}%`;
   if (key.endsWith("_minutes") || key === "idle_minutes_reduced" || key === "best_idle_minutes_reduced") {
     return formatHours(value);
@@ -282,8 +295,49 @@ function formatInline(key, value) {
   return formatScalar(key, value);
 }
 
+function formatQualitySnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const parts = [];
+  if (snapshot.overall_score != null) {
+    parts.push(`Overall ${formatNumber(snapshot.overall_score)}%`);
+  }
+  if (snapshot.student_experience != null) {
+    parts.push(`Students ${formatNumber(snapshot.student_experience)}%`);
+  }
+  if (snapshot.instructor_experience != null) {
+    parts.push(`Instructors ${formatNumber(snapshot.instructor_experience)}%`);
+  }
+  if (snapshot.metrics && typeof snapshot.metrics === "object") {
+    const measures = Object.entries(snapshot.metrics)
+      .filter(([, value]) => value != null)
+      .map(
+        ([key, value]) =>
+          `${METRIC_KEY_LABELS[key] || humanKey(key)} ${formatNumber(value)}`
+      );
+    if (measures.length) parts.push(measures.join(", "));
+  }
+  return parts.length ? parts.join(" · ") : null;
+}
+
+function formatQualityChanges(changes) {
+  if (!changes || typeof changes !== "object") return null;
+  const parts = Object.entries(changes)
+    .filter(([, value]) => value != null)
+    .map(([key, value]) => {
+      const sign = value > 0 ? "+" : "";
+      return `${METRIC_KEY_LABELS[key] || humanKey(key)} ${sign}${formatNumber(value)}`;
+    });
+  return parts.length ? parts.join(", ") : "No measurable change";
+}
+
 function formatValue(key, value) {
   if (isEmptyValue(value)) return null;
+  if (key === "quality_before" || key === "quality_after") {
+    return formatQualitySnapshot(value);
+  }
+  if (key === "quality_changes") {
+    return formatQualityChanges(value);
+  }
   if (Array.isArray(value)) {
     if (value.every((entry) => entry == null || typeof entry !== "object")) {
       return value
@@ -926,7 +980,8 @@ function rulesBadge(feasibility) {
   return badge("Scheduling rules not checked", "neutral");
 }
 
-function categoryMeaning(category) {
+function categoryMeaning(key, category) {
+  if (CATEGORY_MEANINGS[key]) return CATEGORY_MEANINGS[key];
   if (!category || category.status === "not_applicable") {
     return "This area does not apply to the current timetable.";
   }
@@ -959,15 +1014,17 @@ function categoryNote(key, category, metricCount) {
 
 function buildCoverageNote(quality) {
   const coverage = quality.methodology?.coverage;
-  if (!coverage || coverage.score_ceiling == null || coverage.score_ceiling >= 100) return null;
+  if (!coverage || quality.status !== "complete") return null;
+  const unmeasured = Number(coverage.unmeasured_weight_percent || 0);
+  if (!Number.isFinite(unmeasured) || unmeasured <= 0) return null;
   return h(
     "div",
     { class: "quality-callout" },
-    h("strong", { text: "Missing measures lower the top score" }),
+    h("strong", { text: "Some quality measures do not apply" }),
     h("p", {
       text:
-        `${Number(coverage.unmeasured_weight_percent).toFixed(1)}% of the overall weight cannot be measured. ` +
-        `The highest possible score is ${Number(coverage.score_ceiling).toFixed(1)}%, so missing data cannot give a perfect score.`
+        `${unmeasured.toFixed(1)}% of the overall weight is not scored because a measure does not apply to this timetable. ` +
+        "The other measures in that area share its weight, and this does not lower the score."
     })
   );
 }
@@ -1041,7 +1098,7 @@ function buildSummarySection(quality) {
     noteText =
       `The overall score combines Student Experience (${weights.students ?? 35}%), ` +
       `Instructor Experience (${weights.instructors ?? 30}%), and ` +
-      `University Resource Efficiency (${weights.university ?? 35}%).`;
+      `Room Suitability (${weights.university ?? 35}%).`;
   }
 
   const facts = h(
@@ -1148,7 +1205,7 @@ function buildSummarySection(quality) {
           statusBadge(category.status)
         ),
         category.score != null ? progressBar(category.score) : null,
-        h("p", { class: "q-perspective-meaning", text: categoryMeaning(category) })
+        h("p", { class: "q-perspective-meaning", text: categoryMeaning(key, category) })
       )
     );
   });
@@ -1228,10 +1285,21 @@ function buildBreakdownSection(quality) {
       )
     );
     card.appendChild(
-      h("p", { class: "q-area-meaning", text: categoryMeaning(category) })
+      h("p", { class: "q-area-meaning", text: categoryMeaning(key, category) })
     );
     const grid = h("div", { class: "q-measure-grid" });
     items.forEach((component) => {
+      const effective = Number(component.effective_weight);
+      const share =
+        component.status === "complete" && Number.isFinite(effective) && effective > 0
+          ? effective
+          : Number(component.weight);
+      const weightText =
+        component.status === "complete"
+          ? `${formatNumber(share)}% of this area`
+          : component.weight != null
+            ? `${component.weight}% weight, not scored`
+            : "";
       const tile = h("article", { class: "q-measure-card" });
       tile.appendChild(
         h(
@@ -1251,7 +1319,7 @@ function buildBreakdownSection(quality) {
           h("strong", { class: "q-measure-value", text: formatPercent(component.score) }),
           h("span", {
             class: "q-measure-weight",
-            text: `${component.weight ?? "—"}% of this area`
+            text: weightText
           })
         )
       );
@@ -1260,7 +1328,7 @@ function buildBreakdownSection(quality) {
         tile.appendChild(
           h("span", {
             class: "q-measure-affected",
-            text: `${component.affected_count} ${component.affected_count === 1 ? "item" : "items"} scored below the best result`
+            text: `${component.affected_count} ${component.affected_count === 1 ? "item" : "items"} scored below the top result`
           })
         );
       }
@@ -1532,12 +1600,17 @@ function buildRecommendationsSection(quality) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Room usage                                                          */
+/* Room measurements                                                   */
 /* ------------------------------------------------------------------ */
 
-function buildRoomUsageSection(quality) {
-  const indicators = quality.resource_indicators;
-  if (!indicators) return null;
+function buildRoomMeasurementsSection(quality) {
+  const indicators = quality.resource_indicators || {};
+  const categories = quality.stakeholder_categories || {};
+  const weights = quality.stakeholder_weights || {};
+  const roomCategory = categories.university || {};
+  const roomComponent = (quality.components || []).find(
+    (item) => item.key === "room_type_suitability"
+  );
   const coverage = indicators.room_coverage || {};
   const utilization = indicators.room_time_utilization || {};
   const coverageText =
@@ -1548,31 +1621,80 @@ function buildRoomUsageSection(quality) {
     utilization.available && utilization.utilization_percent != null
       ? `${Number(utilization.utilization_percent).toFixed(1)}%`
       : "Not available";
+  const suitabilityScore =
+    roomCategory.score != null ? roomCategory.score : roomComponent?.score;
+  const suitabilityText =
+    suitabilityScore != null ? `${Number(suitabilityScore).toFixed(1)}%` : "Not available";
+  const timeNote = utilization.available
+    ? `${formatHours(utilization.occupied_room_minutes)} used out of ` +
+      `${formatHours(utilization.measured_room_minutes)} available room time ` +
+      `across ${utilization.rooms_available ?? coverage.total_rooms ?? "all"} rooms and all defined weekly periods.`
+    : "";
   const stats = h(
     "div",
-    { class: "resource-grid" },
+    { class: "resource-grid room-measure-grid" },
     h(
       "article",
       { class: "resource-stat" },
-      h("span", { class: "resource-label", text: "Rooms used" }),
+      h(
+        "div",
+        { class: "resource-stat-head" },
+        h("span", { class: "resource-label", text: "Rooms Used" }),
+        badge("Information only", "neutral")
+      ),
       h("strong", { class: "resource-value", text: coverageText }),
       h("span", {
         class: "resource-note",
-        text:
-          "How many rooms are used. This is not scored. Using all rooms is fine when it gives students and instructors better timetables."
-      })
+        text: "Shows how many available rooms have at least one scheduled class."
+      }),
+      h("span", { class: "resource-note", text: "This is not part of the quality score." })
     ),
     h(
       "article",
       { class: "resource-stat" },
-      h("span", { class: "resource-label", text: "Room usage" }),
+      h(
+        "div",
+        { class: "resource-stat-head" },
+        h("span", { class: "resource-label", text: "Room Usage" }),
+        badge("Information only", "neutral")
+      ),
       h("strong", { class: "resource-value", text: utilizationText }),
       h("span", {
         class: "resource-note",
-        text:
-          "Share of room time used on days with in-person classes. This is not scored. A low value is not a problem by itself."
-      })
+        text: "Shows the percentage of available room time occupied by scheduled in-person classes."
+      }),
+      timeNote ? h("span", { class: "resource-note", text: timeNote }) : null,
+      h("span", { class: "resource-note", text: "This is not part of the quality score." })
+    ),
+    h(
+      "article",
+      { class: "resource-stat resource-stat-scored" },
+      h(
+        "div",
+        { class: "resource-stat-head" },
+        h("span", { class: "resource-label", text: "Room Suitability" }),
+        badge(`Scored · ${weights.university ?? 35}% of overall score`, "green")
+      ),
+      h("strong", { class: "resource-value", text: suitabilityText }),
+      h("span", {
+        class: "resource-note",
+        text: "Shows whether classes are assigned to the correct room types."
+      }),
+      h("span", {
+        class: "resource-note",
+        text: "Counts the share of in-person class minutes in the preferred room type: SECTION for sections, LECTURE for lectures, and LAB for labs."
+      }),
+      suitabilityScore != null ? progressBar(suitabilityScore) : null
     )
+  );
+  const explanation = h(
+    "div",
+    { class: "quality-callout room-measure-callout" },
+    h("strong", { text: "What is the difference?" }),
+    h("p", {
+      text:
+        "Room suitability and room usage measure different things. A timetable can achieve 100% room suitability even when many rooms or room periods remain unused. Unused room time is not automatically a scheduling problem."
+    })
   );
   const perRoom = Array.isArray(indicators.per_room) ? indicators.per_room : [];
   let perRoomDetails = null;
@@ -1589,7 +1711,7 @@ function buildRoomUsageSection(quality) {
             text:
               `${room.room} (${room.room_type || "unknown type"}): ${room.sessions} ${Number(room.sessions) === 1 ? "class" : "classes"}, ` +
               `${formatHours(room.occupied_minutes)} used, ` +
-              `${Number(room.utilization_percent).toFixed(1)}% of open hours` +
+              `${Number(room.utilization_percent).toFixed(1)}% of available room time` +
               (room.in_use ? "" : " · not used")
           })
         )
@@ -1602,17 +1724,17 @@ function buildRoomUsageSection(quality) {
     h(
       "div",
       { class: "q-section-head" },
-      h("h2", { class: "q-section-title", text: "Room Usage" }),
+      h("h2", { class: "q-section-title", text: "Room Measurements" }),
       h("p", {
         class: "q-section-sub",
         text:
-          "Shown for information only. It does not change the quality score. A room move is suggested only when it keeps student and instructor timetables, required rules, and room type fit."
+          "Rooms Used and Room Usage are descriptive statistics and do not change the quality score. Room Suitability is the scored measure of room type fit."
       })
     ),
     h(
       "div",
       { class: "card q-rec-section" },
-      h("div", { class: "card-body q-rec-body" }, stats, perRoomDetails)
+      h("div", { class: "card-body q-rec-body" }, stats, explanation, perRoomDetails)
     )
   );
 }
@@ -1635,13 +1757,29 @@ function buildMethodologyCard(quality) {
       METRIC_KEY_LABELS[item.key] || item.label || humanKey(item.key)
     ])
   );
+  const componentByKey = new Map(
+    (quality.components || []).map((item) => [item.key, item])
+  );
   CATEGORY_ORDER.forEach((category) => {
     const metricWeights = weights[category];
     if (!metricWeights) return;
     Object.entries(metricWeights).forEach(([key, weight]) => {
+      const component = componentByKey.get(key);
+      const effective = Number(component?.effective_weight);
+      const usedNote =
+        component?.status === "complete" &&
+        Number.isFinite(effective) &&
+        effective > 0 &&
+        Math.abs(effective - Number(weight)) > 0.05
+          ? ` — ${formatNumber(effective)}% used after a measure was skipped`
+          : component?.status === "complete"
+            ? ""
+            : " — not scored";
       weightRows.push(
         h("li", {
-          text: polishText(`${CATEGORY_LABELS[category]} · ${labels[key] || humanKey(key)}: ${weight}% of this area`)
+          text: polishText(
+            `${CATEGORY_LABELS[category]} · ${labels[key] || humanKey(key)}: ${weight}% of this area${usedNote}`
+          )
         })
       );
     });
@@ -1710,9 +1848,8 @@ function buildQualityView(quality) {
   if (rules) page.appendChild(rules);
   const breakdown = buildBreakdownSection(quality);
   if (breakdown) page.appendChild(breakdown);
+  page.appendChild(buildRoomMeasurementsSection(quality));
   page.appendChild(buildRecommendationsSection(quality));
-  const rooms = buildRoomUsageSection(quality);
-  if (rooms) page.appendChild(rooms);
   page.appendChild(buildMethodologyCard(quality));
   return page;
 }

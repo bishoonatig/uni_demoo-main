@@ -47,6 +47,144 @@ BLOCKER_LABELS = {
     "availability_restriction": "Day or two-period availability limit",
 }
 
+# Metrics compared before and after a proposed gap-filling move. The scores
+# come from the same quality assessment formulas used for the saved timetable.
+GAP_MOVE_METRIC_KEYS = (
+    "student_daily_workload_balance",
+    "student_daily_workload_intensity",
+    "student_attendance_days",
+    "course_distribution",
+    "instructor_daily_workload_balance",
+    "instructor_schedule_compactness",
+    "instructor_teaching_day_distribution",
+)
+GAP_MOVE_STUDENT_METRIC_KEYS = GAP_MOVE_METRIC_KEYS[:4]
+GAP_MOVE_SCORE_TOLERANCE = 0.05
+
+
+def _quality_snapshot_summary(report: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Keep the quality values needed to compare a proposed move."""
+    if not report:
+        return None
+    components = {
+        item.get("key"): item for item in report.get("components", []) if item.get("key")
+    }
+    categories = report.get("stakeholder_categories") or {}
+    feasibility = report.get("feasibility") or {}
+    return {
+        "overall_score": report.get("score_percent"),
+        "status": report.get("status"),
+        "hard_rules_valid": feasibility.get("valid"),
+        "student_experience": (categories.get("students") or {}).get("score"),
+        "instructor_experience": (categories.get("instructors") or {}).get("score"),
+        "room_suitability": (categories.get("university") or {}).get("score"),
+        "metrics": {
+            key: (components.get(key) or {}).get("score")
+            for key in GAP_MOVE_METRIC_KEYS
+        },
+    }
+
+
+def _gap_move_quality_decision(
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+) -> tuple[bool, list[str], dict[str, float | None]]:
+    """Accept a gap-filling move only when it protects student experience."""
+    changes: dict[str, float | None] = {}
+    for key in GAP_MOVE_METRIC_KEYS:
+        before_value = (
+            (before or {}).get("metrics", {}).get(key)
+        )
+        after_value = (
+            (after or {}).get("metrics", {}).get(key)
+        )
+        changes[key] = (
+            round(float(after_value) - float(before_value), 1)
+            if before_value is not None and after_value is not None
+            else None
+        )
+    if not before or before.get("overall_score") is None:
+        return False, ["quality_before_unavailable"], changes
+    if (
+        not after
+        or after.get("hard_rules_valid") is not True
+        or after.get("status") != "complete"
+        or after.get("overall_score") is None
+    ):
+        return False, ["hard_rule_violation"], changes
+
+    reasons: list[str] = []
+    if float(after["overall_score"]) < (
+        float(before["overall_score"]) - GAP_MOVE_SCORE_TOLERANCE
+    ):
+        reasons.append("lowers_overall_quality")
+    student_metric_drop = any(
+        before["metrics"].get(key) is not None
+        and after["metrics"].get(key) is not None
+        and float(after["metrics"][key])
+        < float(before["metrics"][key]) - GAP_MOVE_SCORE_TOLERANCE
+        for key in GAP_MOVE_STUDENT_METRIC_KEYS
+    )
+    student_area_drop = (
+        before.get("student_experience") is not None
+        and after.get("student_experience") is not None
+        and float(after["student_experience"])
+        < float(before["student_experience"]) - GAP_MOVE_SCORE_TOLERANCE
+    )
+    if student_metric_drop or student_area_drop:
+        reasons.append("harms_student_experience")
+    instructor_area_drop = (
+        before.get("instructor_experience") is not None
+        and after.get("instructor_experience") is not None
+        and float(after["instructor_experience"])
+        < float(before["instructor_experience"]) - GAP_MOVE_SCORE_TOLERANCE
+    )
+    if instructor_area_drop:
+        reasons.append("worsens_instructor_experience")
+    return not reasons, reasons, changes
+
+
+def _moved_snapshot(
+    snapshot: dict[str, Any],
+    session_id: int,
+    candidate_slot_id: int,
+    candidate_day: int,
+    candidate_start: int,
+    candidate_end: int,
+    candidate_duration: int,
+    room_id: int | None,
+) -> dict[str, Any]:
+    """Return a copy of the snapshot with one class moved to a new period."""
+    moved = dict(snapshot)
+    moved_sessions: list[dict[str, Any]] = []
+    rooms_by_id = {room["id"]: room for room in snapshot["rooms"]}
+    for item in snapshot["sessions"]:
+        if item["session_id"] != session_id:
+            moved_sessions.append(item)
+            continue
+        updated = dict(item)
+        updated["slot_id"] = candidate_slot_id
+        updated["day"] = candidate_day
+        updated["start"] = candidate_start
+        updated["end"] = candidate_end
+        updated["duration"] = candidate_duration
+        updated["window"] = (candidate_start, candidate_end)
+        covered = [candidate_slot_id]
+        if item.get("is_seconded_offline") and candidate_day in (FRIDAY, SATURDAY):
+            following = snapshot["next_slot_by_id"].get(candidate_slot_id)
+            if following is not None:
+                covered.append(following["id"])
+        updated["covered_slot_ids"] = covered
+        if room_id is not None and room_id in rooms_by_id:
+            room = rooms_by_id[room_id]
+            updated["room_id"] = room["id"]
+            updated["room_name"] = room["name"]
+            updated["room_capacity"] = room["capacity"]
+            updated["room_type"] = room["room_type"]
+        moved_sessions.append(updated)
+    moved["sessions"] = moved_sessions
+    return moved
+
 
 def _overlaps(first: tuple[int, int], second: tuple[int, int]) -> bool:
     return first[0] < second[1] and second[0] < first[1]
@@ -113,6 +251,8 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
 
     This post-generation diagnostic never changes the timetable. Alternative
     periods are screened against direct conflicts and the modelled daily rules.
+    Room moves are suggested only to put a class in its preferred room type
+    without changing student or instructor timetables.
     """
     snapshot = load_timetable_snapshot(connection, None)
     session_list = [s for s in snapshot["sessions"] if not s["invalid_slot"]]
@@ -174,7 +314,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
     blocker_totals: Counter[str] = Counter()
     constrained_sessions: list[dict[str, Any]] = []
     total_alternatives = 0
-    feasible_alternatives: dict[int, list[tuple[int, int, int, int, int]]] = defaultdict(list)
+    feasible_alternatives: dict[int, list[tuple[int, int, int, int, int, int | None]]] = defaultdict(list)
 
     for session in session_list:
         sid = session["session_id"]
@@ -290,19 +430,32 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                 if instructor_day_counts[(instructor_id, candidate_day)] + 1 > MAX_DAILY_SESSIONS:
                     blockers.add("instructor_daily_limit")
 
+            chosen_room_id: int | None = None
             if not session["online"]:
                 compatible_rooms = [room for room in rooms if _room_fits(room, session)]
-                room_available = False
-                for room in compatible_rooms:
+                current_room_type = str(session.get("room_type") or "").casefold()
+                ordered_rooms = sorted(
+                    compatible_rooms,
+                    key=lambda room: (
+                        0 if room["id"] == session["room_id"] else 1,
+                        0
+                        if current_room_type
+                        and str(room.get("room_type") or "").casefold()
+                        == current_room_type
+                        else 1,
+                        room["id"],
+                    ),
+                )
+                for room in ordered_rooms:
                     intervals = room_intervals.get((room["id"], candidate_day), [])
                     if not any(
                         other_id != sid
                         and _overlaps((start, end), candidate_interval)
                         for start, end, other_id in intervals
                     ):
-                        room_available = True
+                        chosen_room_id = room["id"]
                         break
-                if not compatible_rooms or not room_available:
+                if not compatible_rooms or chosen_room_id is None:
                     blockers.add("room_unavailable")
 
             if blockers:
@@ -316,6 +469,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                         candidate_start,
                         candidate_end,
                         candidate_duration,
+                        chosen_room_id,
                     )
                 )
 
@@ -350,68 +504,64 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
     resource_summary = room_resource_summary(snapshot)
 
     # ------------------------------------------------------------------
-    # Avoidable resource fragmentation: recommend a room move only when it
-    # releases a single-session room without hurting students, instructors,
-    # hard constraints, or room-type suitability.
+    # Room type improvement: suggest a room move only when it puts a class
+    # into its preferred room type at the same day and period, keeps student
+    # and instructor timetables unchanged, fits room capacity, and passes
+    # the required room rules. Room usage is descriptive and is never a
+    # reason to move a class.
     # ------------------------------------------------------------------
     room_session_counts: Counter[int] = Counter()
-    used_room_ids: set[int] = set()
     for session in session_list:
-        if not session["online"] and session["room_id"] is not None:
+        if not session["online"] and session["room_id"] in room_by_id:
             room_session_counts[session["room_id"]] += 1
-            used_room_ids.add(session["room_id"])
-    utilization_info = resource_summary.get("room_time_utilization") or {}
-    rooms_used_before = len(used_room_ids)
-    rooms_used_current = rooms_used_before
-    active_day_minutes = int(utilization_info.get("active_day_defined_minutes") or 0)
-    occupied_minutes = int(utilization_info.get("occupied_room_minutes") or 0)
-    total_rooms = len(rooms)
-    fragmentation: list[dict[str, Any]] = []
-    if (
-        utilization_info.get("available")
-        and rooms_used_before > 1
-        and active_day_minutes > 0
-    ):
-        # Screen moves in a deterministic sequence and update room use after
-        # each accepted move. This prevents cyclic swaps where two moves are
-        # individually attractive but cancel each other when both are applied.
+    suitability_sessions = [
+        session
+        for session in session_list
+        if not session["online"]
+        and session["room_id"] in room_by_id
+        and str(session.get("activity_type") or "").casefold()
+        in ("lecture", "section", "lab")
+    ]
+    suitability_measurable = bool(suitability_sessions) and all(
+        session.get("room_type") is not None for session in suitability_sessions
+    )
+    suitability_moves: list[dict[str, Any]] = []
+    moved_minutes = 0
+    total_suitability_minutes = 0
+    matched_before = 0
+    if suitability_measurable:
+        total_suitability_minutes = sum(
+            session["duration"] for session in suitability_sessions
+        )
+        matched_before = sum(
+            session["duration"]
+            for session in suitability_sessions
+            if str(session["room_type"]).casefold()
+            == str(session["activity_type"]).casefold()
+        )
+        # Screen moves in a deterministic sequence and update room intervals
+        # after each accepted move so two classes never move into the same
+        # room at the same time.
         for session in sorted(
-            session_list, key=lambda item: (item["room_id"] or 0, item["session_id"])
+            suitability_sessions,
+            key=lambda item: (item["room_id"] or 0, item["session_id"]),
         ):
-            activity = str(session.get("activity_type") or "").casefold()
-            if (
-                session["online"]
-                or session["room_id"] is None
-                or session["invalid_slot"]
-                or activity not in ("lecture", "section", "lab")
-            ):
-                continue
-            source_room_id = session["room_id"]
-            if room_session_counts[source_room_id] != 1:
-                continue
-            if rooms_used_current <= 1:
-                break
-            source_room = room_by_id.get(source_room_id)
+            activity = str(session["activity_type"]).casefold()
+            source_room = room_by_id.get(session["room_id"])
             if source_room is None or not source_room.get("room_type"):
                 continue
-            current_preferred = (
-                str(source_room["room_type"]).casefold() == activity
-            )
-            candidates: list[tuple[int, int, dict[str, Any], bool]] = []
+            current_preferred = str(source_room["room_type"]).casefold() == activity
+            if current_preferred:
+                continue
+            target_candidates: list[dict[str, Any]] = []
             for target_room in rooms:
-                if target_room["id"] == source_room_id:
-                    continue
-                if room_session_counts[target_room["id"]] <= 0:
+                if target_room["id"] == source_room["id"]:
                     continue
                 if not target_room.get("room_type"):
                     continue
-                if not _room_fits(target_room, session):
+                if str(target_room["room_type"]).casefold() != activity:
                     continue
-                target_preferred = (
-                    str(target_room["room_type"]).casefold() == activity
-                )
-                # Never lower room-type suitability just to raise utilization.
-                if target_preferred < current_preferred:
+                if not _room_fits(target_room, session):
                     continue
                 intervals = room_intervals.get((target_room["id"], session["day"]), [])
                 if any(
@@ -420,25 +570,17 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     for start, end, other_id in intervals
                 ):
                     continue
-                candidates.append(
-                    (0 if target_preferred else 1, target_room["id"], target_room, target_preferred)
-                )
-            if not candidates:
+                target_candidates.append(target_room)
+            if not target_candidates:
                 continue
-            candidates.sort(key=lambda item: (item[0], item[1]))
-            _, _, target_room, target_preferred = candidates[0]
-            rooms_used_after_move = rooms_used_current - 1
-            available_before = rooms_used_current * active_day_minutes
-            available_after = rooms_used_after_move * active_day_minutes
-            utilization_before = 100.0 * occupied_minutes / available_before
-            utilization_after = 100.0 * occupied_minutes / available_after
-            coverage_before = (
-                100.0 * rooms_used_current / total_rooms if total_rooms else 0.0
+            target_candidates.sort(
+                key=lambda room: (
+                    0 if room_session_counts[room["id"]] > 0 else 1,
+                    room["id"],
+                )
             )
-            coverage_after = (
-                100.0 * rooms_used_after_move / total_rooms if total_rooms else 0.0
-            )
-            fragmentation.append(
+            target_room = target_candidates[0]
+            suitability_moves.append(
                 {
                     "session": session_label(session),
                     "course": session["course_code"],
@@ -453,104 +595,112 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     "to_room_type": target_room["room_type"],
                     "students_unchanged": True,
                     "instructors_unchanged": True,
-                    "room_type_suitability_effect": (
-                        "improved"
-                        if target_preferred and not current_preferred
-                        else "unchanged"
-                    ),
+                    "room_type_suitability_effect": "improved",
                     "hard_constraints_screened": [
-                        "Target room is free at the same day and period.",
-                        "Target room capacity fits the session.",
-                        "Target room type satisfies the hard activity rule.",
-                        "Day, period, instructor, and student groups stay the same.",
+                        "Same day and period, so student and instructor timetables do not change.",
+                        "Target room has enough seats for the class.",
+                        "Target room type matches the class type (SECTION for sections, LECTURE for lectures, LAB for labs).",
+                        "Target room is free at that day and period in the saved timetable.",
                     ],
-                    "rooms_used_before": rooms_used_current,
-                    "rooms_used_after": rooms_used_after_move,
-                    "room_coverage_before_percent": round(coverage_before, 1),
-                    "room_coverage_after_percent": round(coverage_after, 1),
-                    "utilization_before_percent": round(utilization_before, 1),
-                    "utilization_after_percent": round(utilization_after, 1),
-                    "utilization_gain_percentage_points": round(
-                        utilization_after - utilization_before, 1
-                    ),
                     "duration_minutes": session["duration"],
                 }
             )
-            room_session_counts[source_room_id] = 0
+            moved_minutes += session["duration"]
+            room_session_counts[source_room["id"]] -= 1
             room_session_counts[target_room["id"]] += 1
             room_intervals[(target_room["id"], session["day"])].append(
                 (session["start"], session["end"], session["session_id"])
             )
-            rooms_used_current = rooms_used_after_move
-    if fragmentation:
-        rooms_used_after = rooms_used_current
-        available_after = rooms_used_after * active_day_minutes
-        utilization_after_all = 100.0 * occupied_minutes / available_after
-        utilization_before = float(utilization_info.get("utilization_percent") or 0.0)
-        gain_all = max(0.0, utilization_after_all - utilization_before)
+    if suitability_moves and total_suitability_minutes > 0:
+        score_before = 100.0 * matched_before / total_suitability_minutes
+        score_after = (
+            100.0 * (matched_before + moved_minutes) / total_suitability_minutes
+        )
         findings.append(
             {
                 "key": "avoidable_resource_fragmentation",
                 "type": "opportunity",
                 "perspective": "university",
-                "related_metric": None,
-                "category": "Room use",
+                "related_metric": "room_type_suitability",
+                "category": "university",
                 "severity": "low",
-                "priority_score": float(len(fragmentation)),
+                "priority_score": round(
+                    100.0 * moved_minutes / total_suitability_minutes, 1
+                ),
                 "title": (
-                    f"{len(fragmentation)} room(s) used by one class can be freed "
-                    "without changing student or instructor timetables"
+                    f"{len(suitability_moves)} class(es) can move to a room type "
+                    "that fits better at the same time"
                 ),
                 "what_is_wrong": (
-                    "Optional room cleanup, not a quality issue: "
-                    "some rooms host only one class while another matching "
-                    "room is already in use and free on the same day and period."
+                    "These classes are not in the preferred room type for their "
+                    "class, and a free room with the preferred type is available "
+                    "at the same day and period. This is a checked move option "
+                    "for the Suitable Room Type measure, not a separate weakness."
                 ),
                 "evidence": (
-                    f"The timetable uses {rooms_used_before} of {total_rooms} rooms "
-                    f"and room usage is "
-                    f"{float(utilization_info.get('utilization_percent') or 0.0):.1f}% "
-                    "(not scored). "
-                    f"{len(fragmentation)} listed class(es) can move to a room that is "
-                    "already in use on the same day and period, with enough seats, "
-                    "the right room type, and no drop in room type match. "
-                    "Student and instructor timetables do not change."
+                    f"{len(suitability_moves)} class(es) can move in the same period "
+                    "to a free room that has the preferred room type and enough seats. "
+                    f"Room Suitability is {score_before:.1f}% before these moves. "
+                    "Each move keeps the day, period, instructor, and student groups "
+                    "the same."
                 ),
                 "where": "See the affected classes, current rooms, and suggested rooms below.",
                 "who_affected": (
-                    "No student or instructor timetable changes. Only the room "
-                    "changes for the listed classes. University "
-                    f"operations can free {len(fragmentation)} room(s) from "
-                    "active use."
+                    "The listed classes and the rooms they use. Student and "
+                    "instructor timetables do not change."
                 ),
                 "why_it_happens": (
-                    "A class uses a room that no other class uses, while a matching "
-                    "room that is already in use is free at that period."
+                    "The class uses a room of another type while a matching room "
+                    "is free at the same time. Sections may use any room type, but "
+                    "a SECTION room is preferred. Lectures and labs require a "
+                    "matching room type by rule."
                 ),
                 "recommendation": (
-                    "Review the listed room moves for the same period in the given order "
-                    "in the timetable editor. Confirm each room is free in practice; "
-                    "room calendars are not stored. Do not apply a move if it would "
-                    "lower room type match or clash with another change."
+                    "Review the listed room moves one at a time in the timetable "
+                    "editor. Confirm each room is free in practice because room "
+                    "calendars are not stored. Do not apply a move if it would "
+                    "lower Room Suitability or break another required rule."
                 ),
                 "expected_benefit": (
-                    f"Can free up to {len(fragmentation)} room(s) from the rooms in use "
-                    f"and raise room usage from "
-                    f"{utilization_before:.1f}% to about {utilization_after_all:.1f}% "
-                    f"(+{gain_all:.1f} percentage points) if all listed moves are "
-                    "applied. It does not change the quality score, because rooms used "
-                    "and room usage are not scored. Moves are checked in order. "
-                    "Check again after each change."
+                    "Room Suitability can rise by up to "
+                    f"{score_after - score_before:.1f} points (from "
+                    f"{score_before:.1f}% to {score_after:.1f}%) if all listed "
+                    "moves are applied. Student schedules, instructor schedules, "
+                    "room capacity, and required rules stay the same. This is the "
+                    "highest possible gain from these moves; check again after "
+                    "each change. Room usage is not scored and is not the reason "
+                    "for these moves."
                 ),
-                "affected": fragmentation,
-                "affected_count": len(fragmentation),
+                "affected": suitability_moves,
+                "affected_count": len(suitability_moves),
             }
         )
 
     # ------------------------------------------------------------------
     # Instructor gap opportunity: a conflict-free move fills an idle gap.
+    # Each candidate move is checked with the real quality formulas before
+    # and after. Moves that lower overall quality, student experience, or
+    # instructor experience are rejected instead of recommended.
     # ------------------------------------------------------------------
     gap_opportunities: list[dict[str, Any]] = []
+    gap_rejected_reasons: Counter[str] = Counter()
+    gap_rejected_move_count = 0
+    gap_quality_evaluator: Any = None
+    gap_quality_before: dict[str, Any] | None = None
+    gap_quality_before_ready = False
+
+    def evaluate_gap_quality(
+        moved_snapshot: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        nonlocal gap_quality_evaluator
+        if gap_quality_evaluator is None:
+            try:
+                from services.quality_score import calculate_quality_from_snapshot
+            except ImportError:
+                from quality_score import calculate_quality_from_snapshot  # type: ignore[no-redef]
+            gap_quality_evaluator = calculate_quality_from_snapshot
+        return gap_quality_evaluator(moved_snapshot)
+
     for (instructor_id, day), day_sessions in instructor_day_sessions.items():
         if len(day_sessions) < 2:
             continue
@@ -593,6 +743,7 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     candidate_start,
                     candidate_end,
                     candidate_duration,
+                    candidate_room_id,
                 ) in feasible_alternatives.get(session["session_id"], []):
                     if candidate_day != day or candidate_slot_id not in missing_slot_ids:
                         continue
@@ -617,6 +768,31 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                     )
                     if net_change >= 0:
                         continue
+                    if not gap_quality_before_ready:
+                        gap_quality_before = _quality_snapshot_summary(
+                            evaluate_gap_quality(snapshot)
+                        )
+                        gap_quality_before_ready = True
+                    moved_snapshot = _moved_snapshot(
+                        snapshot,
+                        session["session_id"],
+                        candidate_slot_id,
+                        candidate_day,
+                        candidate_start,
+                        candidate_end,
+                        candidate_duration,
+                        candidate_room_id,
+                    )
+                    quality_after = _quality_snapshot_summary(
+                        evaluate_gap_quality(moved_snapshot)
+                    )
+                    accepted, rejection_reasons, metric_changes = (
+                        _gap_move_quality_decision(gap_quality_before, quality_after)
+                    )
+                    if not accepted:
+                        gap_rejected_move_count += 1
+                        gap_rejected_reasons.update(rejection_reasons)
+                        continue
                     movable.append(
                         {
                             "session": session_label(session),
@@ -625,11 +801,36 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                             "to_day": day_name(candidate_day),
                             "to_period": format_period(candidate_start, candidate_end),
                             "idle_minutes_reduced": -net_change,
+                            "overall_score_change": round(
+                                float(quality_after["overall_score"])
+                                - float(gap_quality_before["overall_score"]),
+                                1,
+                            ),
+                            "student_experience_change": round(
+                                float(quality_after["student_experience"])
+                                - float(gap_quality_before["student_experience"]),
+                                1,
+                            ),
+                            "instructor_experience_change": round(
+                                float(quality_after["instructor_experience"])
+                                - float(gap_quality_before["instructor_experience"]),
+                                1,
+                            ),
+                            "quality_before": gap_quality_before,
+                            "quality_after": quality_after,
+                            "quality_changes": metric_changes,
                         }
                     )
         if not movable:
             continue
-        movable.sort(key=lambda item: (-item["idle_minutes_reduced"], item["session"]))
+        movable.sort(
+            key=lambda item: (
+                -item["instructor_experience_change"],
+                -item["overall_score_change"],
+                -item["idle_minutes_reduced"],
+                item["session"],
+            )
+        )
         instructor = day_sessions[0]["instructor_name"]
         gap_opportunities.append(
             {
@@ -640,13 +841,29 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                 "movable_sessions": movable[:5],
                 "movable_session_count": len(movable),
                 "best_idle_minutes_reduced": movable[0]["idle_minutes_reduced"],
+                "best_overall_score_change": movable[0]["overall_score_change"],
+                "best_instructor_experience_change": movable[0][
+                    "instructor_experience_change"
+                ],
             }
         )
+    rejected_gap_moves = gap_rejected_move_count
     if gap_opportunities:
         gap_opportunities.sort(
-            key=lambda item: (-item["best_idle_minutes_reduced"], item["instructor"])
+            key=lambda item: (
+                -item["best_instructor_experience_change"],
+                -item["best_overall_score_change"],
+                -item["best_idle_minutes_reduced"],
+                item["instructor"],
+            )
         )
         total_fillable = sum(item["best_idle_minutes_reduced"] for item in gap_opportunities)
+        rejected_note = (
+            f" {rejected_gap_moves} other checked move(s) were rejected because they "
+            "did not pass the rule or quality checks."
+            if rejected_gap_moves
+            else ""
+        )
         findings.append(
             {
                 "key": "instructor_gap_opportunity",
@@ -658,20 +875,25 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                 "priority_score": round(total_fillable / 60.0, 1),
                 "title": (
                     f"{len(gap_opportunities)} instructor day gap(s) can be reduced "
-                    "by moves with no clashes"
+                    "by moves that pass quality checks"
                 ),
                 "what_is_wrong": (
                     "These instructor days have free periods between the first and "
                     "last class. At least one class on another day of the same "
-                    "instructor has a checked option inside a gap."
+                    "instructor has a checked option inside a gap that does not "
+                    "lower overall quality or student experience. This is a checked "
+                    "move option for Fewer Gaps in Instructor Days, not a separate weakness."
                 ),
                 "evidence": (
                     f"{len(gap_opportunities)} instructor day(s) have free gaps and "
-                    "at least one checked class move that reduces total free time. "
-                    "The best single move in each gap reduces free time by the amount shown."
+                    "at least one checked class move that reduces total free time "
+                    "without hurting student experience. The best single move in "
+                    "each gap reduces free time by the amount shown." + rejected_note
                 ),
                 "where": "See the affected instructor days, gaps, and candidate classes.",
-                "who_affected": "The listed instructors and their students.",
+                "who_affected": (
+                    "The listed instructors and the students in the moved classes."
+                ),
                 "why_it_happens": (
                     "Classes that could sit closer together have free "
                     "periods between them. The builder could not close the gap "
@@ -679,14 +901,16 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                 ),
                 "recommendation": (
                     "Review the listed moves one at a time and apply them in the "
-                    "timetable editor. Each move was checked for clashes and "
-                    "student group daily rules, but the full builder is still the "
-                    "final check."
+                    "timetable editor. Each move was checked for clashes, required "
+                    "rules, and its actual before-and-after quality effect. The full "
+                    "builder is still the final check."
                 ),
                 "expected_benefit": (
                     f"The listed best single moves could reduce instructor free time by "
-                    f"up to {total_fillable} minutes per week in total. Moves can affect "
-                    "each other, so check again after each change."
+                    f"up to {total_fillable} minutes per week in total. Each listed "
+                    "move shows the actual quality scores before and after, using the "
+                    "existing quality formulas. No overall point estimate is added. "
+                    "Moves can affect each other, so check again after each change."
                 ),
                 "affected": gap_opportunities,
                 "affected_count": len(gap_opportunities),
@@ -790,11 +1014,16 @@ def analyze_timetable_bottlenecks(connection: Any) -> dict[str, Any]:
                 for key, count in blocker_totals.most_common()
             ],
         },
+        "gap_move_screening": {
+            "rejected_moves": rejected_gap_moves,
+            "rejection_reasons": dict(gap_rejected_reasons),
+        },
         "limitations": [
             "This check finds visible ideas and limits. It does not prove that a move passes every daily rule or that no better timetable exists.",
             "Other periods are checked for room, instructor, and student group clashes, plus the daily class limits, the limit on days on campus, the no-gap rule, and the minimum course rule. The full builder must still check any move.",
             "Gap-filling moves and room moves are compared one at a time. Moves can affect each other. Check again after each manual change.",
-            "Rooms used and room usage are for information only, not scored. A room move is suggested only when a move in the same period frees a room used by one class, keeps student and instructor timetables the same, passes the rule check, and does not lower room type match.",
+            "A gap-filling move is listed only when its actual before-and-after quality score is not lower, student experience is not lower for any student measure, and instructor experience is not lower. These checks use the same quality formulas as the saved timetable score. A move that lowers overall quality or harms students is rejected, not recommended.",
+            "Rooms used and room usage are for information only, not scored. Unused room time is not treated as a problem. A room move is suggested only when a move in the same period puts a class in its preferred room type, keeps student and instructor timetables the same, meets room capacity, and passes the required rules.",
             "Room capacity is a required rule only. It is not scored and is not suggested as a quality gain.",
             "The reasons given are likely explanations based on the saved timetable, not proof of one single cause.",
         ],
@@ -871,11 +1100,17 @@ def build_quality_diagnostics(
             continue
 
         category_weight = stakeholder_weights.get(category)
+        effective_weight = component.get("effective_weight")
+        try:
+            effective_weight_value = float(effective_weight)
+        except (TypeError, ValueError):
+            effective_weight_value = 0.0
+        point_weight = effective_weight_value if effective_weight_value > 0 else weight
         potential_points = (
             (category_weight / 100.0)
-            * (weight / 100.0)
+            * (point_weight / 100.0)
             * (100.0 - score)
-            if overall_score_valid and category_weight is not None and weight > 0
+            if overall_score_valid and category_weight is not None and point_weight > 0
             else None
         )
         if score < CRITICAL_SCORE_THRESHOLD:
@@ -890,8 +1125,8 @@ def build_quality_diagnostics(
             expected_benefit = (
                 f"Up to {potential_points:.1f} points on the overall score if this "
                 "metric reaches 100 and every other metric stays the same "
-                f"({category_weight}% area weight × {weight:.0f}% metric weight "
-                f"× {100.0 - score:.1f} missing points). This is the highest possible "
+                f"({category_weight}% area weight × {point_weight:g}% share of the "
+                f"area × {100.0 - score:.1f} missing points). This is the highest possible "
                 "gain, not a guaranteed gain."
             )
         else:
@@ -950,11 +1185,11 @@ def build_quality_diagnostics(
         "findings": findings,
         "limitations": [
             "Issues describe measured weaknesses in the saved timetable. They do not prove that a suggested change is valid or that no better timetable exists.",
-            "Expected points use each metric's set weight and assume all other metrics stay the same. They are the highest possible gain, not predicted results.",
+            "Expected points use each measure's effective share of its area (after measures that do not apply are skipped) and assume all other measures stay the same. They are the highest possible gain, not predicted results.",
             "Scheduling rule violations hide the overall score and are reported separately from quality issues.",
             "Student class load uses data by student group, built from academic term plus group number, because individual student enrollments are not stored.",
             "Room usage assumes every room is free in every defined period because room calendars are not stored.",
             "Instructor availability is limited to the stored Friday-available flag. Preferred teaching days and locations are not stored.",
-            "A metric that cannot be measured is skipped in its area average and lowers the highest possible overall score instead of adding points.",
+            "A quality measure that does not apply is skipped and the other measures in its area share its weight. A measure that cannot be measured because data is missing or not valid withholds the overall score.",
         ],
     }

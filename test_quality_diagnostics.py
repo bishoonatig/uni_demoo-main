@@ -2,6 +2,7 @@ import unittest
 from datetime import time
 
 from services.quality_score import (
+    METRIC_LABELS,
     METRIC_WEIGHTS,
     OPTIMIZER_ALIGNMENT,
     STAKEHOLDER_METRICS,
@@ -14,12 +15,17 @@ from services.quality_score import (
     _intensity_day_score,
     _spacing_score,
     _teaching_days_score,
+    calculate_quality_from_snapshot,
     calculate_timetable_quality,
 )
 from services.timetable_diagnostics import (
+    GAP_MOVE_METRIC_KEYS,
+    _gap_move_quality_decision,
+    _moved_snapshot,
     analyze_timetable_bottlenecks,
     build_quality_diagnostics,
 )
+from services.timetable_snapshot import load_timetable_snapshot
 from timetable_scheduler import Room, Session, TimeSlot, generate_schedule
 
 
@@ -155,6 +161,14 @@ class PureMetricTests(unittest.TestCase):
             METRIC_WEIGHTS["university"],
             {"room_type_suitability": 100},
         )
+        self.assertEqual(
+            METRIC_LABELS["course_distribution"],
+            "Even Spread of Repeated Classes",
+        )
+        self.assertEqual(
+            METRIC_LABELS["room_type_suitability"],
+            "Suitable Room Type",
+        )
         for metric_key, alignment in OPTIMIZER_ALIGNMENT.items():
             self.assertIn(alignment["level"], {"direct", "partial", "none"})
             self.assertTrue(alignment["objective"], metric_key)
@@ -244,7 +258,7 @@ class AggregationTests(unittest.TestCase):
         self.assertEqual(coverage["unmeasured_weight_percent"], 0.0)
         self.assertEqual(coverage["score_ceiling"], 100.0)
 
-    def test_not_applicable_metric_is_reweighted_and_caps_ceiling(self):
+    def test_not_applicable_metric_is_reweighted_and_does_not_cap_score(self):
         results = build_metric_results(
             100.0,
             {
@@ -264,8 +278,8 @@ class AggregationTests(unittest.TestCase):
             37.5,
         )
         self.assertAlmostEqual(coverage["unmeasured_weight_percent"], 7.0, places=1)
-        self.assertAlmostEqual(coverage["score_ceiling"], 97.9, places=1)
-        self.assertAlmostEqual(overall, 97.9, places=1)
+        self.assertEqual(coverage["score_ceiling"], 100.0)
+        self.assertAlmostEqual(overall, 100.0, places=1)
 
     def test_incomplete_metric_withholds_overall_score(self):
         results = build_metric_results(
@@ -315,7 +329,9 @@ class QualityReportTests(unittest.TestCase):
             "not_applicable",
         )
         self.assertTrue(result["stakeholder_categories"]["instructors"]["reweighted"])
-        self.assertLess(result["methodology"]["coverage"]["score_ceiling"], 100.0)
+        self.assertEqual(result["methodology"]["coverage"]["score_ceiling"], 100.0)
+        self.assertIn("room suitability", result["description"].lower())
+        self.assertNotIn("resource efficiency", result["description"].lower())
 
         finding = next(
             item
@@ -571,7 +587,7 @@ class QualityReportTests(unittest.TestCase):
         self.assertFalse(two_indicator["scored"])
         self.assertEqual(one_indicator["room_coverage"]["rooms_used"], 1)
         self.assertEqual(two_indicator["room_coverage"]["rooms_used"], 2)
-        self.assertEqual(one_indicator["room_time_utilization"]["utilization_percent"], 50.0)
+        self.assertEqual(one_indicator["room_time_utilization"]["utilization_percent"], 25.0)
         self.assertEqual(two_indicator["room_time_utilization"]["utilization_percent"], 25.0)
         self.assertFalse(
             any(
@@ -579,6 +595,82 @@ class QualityReportTests(unittest.TestCase):
                 for item in one_room["diagnostics"]["findings"]
             )
         )
+
+    def test_room_usage_value_does_not_change_the_quality_score(self):
+        def make_connection(extra_room):
+            connection = QualityAssessmentConnection()
+            connection.slots = [(1, 1, time(9), time(10))]
+            connection.rows = [
+                make_row(1, slot_id=1, day=1, start=time(9), end=time(10))
+            ]
+            connection.rooms = [(1, "R1", 30, "LECTURE")]
+            if extra_room:
+                connection.rooms.append((2, "R2", 30, "LECTURE"))
+            return connection
+
+        one_room = calculate_timetable_quality(
+            make_connection(False), [{"session_id": 1}]
+        )
+        two_rooms = calculate_timetable_quality(
+            make_connection(True), [{"session_id": 1}]
+        )
+        self.assertEqual(one_room["status"], "complete")
+        self.assertEqual(two_rooms["status"], "complete")
+        self.assertEqual(one_room["score_percent"], two_rooms["score_percent"])
+        self.assertEqual(
+            [item["score"] for item in one_room["components"]],
+            [item["score"] for item in two_rooms["components"]],
+        )
+        self.assertEqual(
+            one_room["resource_indicators"]["room_time_utilization"][
+                "utilization_percent"
+            ],
+            100.0,
+        )
+        self.assertEqual(
+            two_rooms["resource_indicators"]["room_time_utilization"][
+                "utilization_percent"
+            ],
+            50.0,
+        )
+
+    def test_room_usage_includes_unused_rooms_and_all_defined_periods(self):
+        connection = QualityAssessmentConnection()
+        connection.slots = [
+            (1, 1, time(9), time(10)),
+            (2, 2, time(9), time(10)),
+        ]
+        connection.rooms = [
+            (1, "R1", 30, "LECTURE"),
+            (2, "R2", 30, "LECTURE"),
+        ]
+        connection.rows = [
+            make_row(1, slot_id=1, day=1, start=time(9), end=time(10))
+        ]
+        result = calculate_timetable_quality(connection, [{"session_id": 1}])
+        self.assertEqual(result["status"], "complete")
+        utilization = result["resource_indicators"]["room_time_utilization"]
+        self.assertEqual(utilization["occupied_room_minutes"], 60)
+        self.assertEqual(utilization["measured_room_minutes"], 240)
+        self.assertEqual(utilization["utilization_percent"], 25.0)
+
+    def test_room_usage_is_unavailable_when_an_in_person_class_has_no_room(self):
+        connection = QualityAssessmentConnection()
+        connection.slots = [(1, 1, time(9), time(10))]
+        connection.rows = [
+            make_row(
+                1,
+                room_id=None,
+                room_name=None,
+                room_capacity=None,
+                room_type=None,
+            )
+        ]
+        result = calculate_timetable_quality(connection, [{"session_id": 1}])
+        utilization = result["resource_indicators"]["room_time_utilization"]
+        self.assertFalse(utilization["available"])
+        self.assertIsNone(utilization["utilization_percent"])
+        self.assertEqual(utilization["unassigned_in_person_sessions"], 1)
 
     def test_invalid_session_slot_data_withholds_assessment(self):
         connection = QualityAssessmentConnection()
@@ -759,6 +851,90 @@ class DiagnosticBuilderTests(unittest.TestCase):
         self.assertTrue(result["limitations"])
 
 
+class DiagnosticPointTests(unittest.TestCase):
+    def test_expected_points_use_effective_share_after_skipped_measure(self):
+        components = [
+            {
+                "key": "student_daily_workload_balance",
+                "category": "students",
+                "label": "Student Daily Class Balance",
+                "score": 84.9,
+                "status": "complete",
+                "weight": 30,
+                "effective_weight": 42.9,
+                "explanation": "",
+            },
+            {
+                "key": "student_attendance_days",
+                "category": "students",
+                "label": "Days on Campus",
+                "score": 66.1,
+                "status": "complete",
+                "weight": 20,
+                "effective_weight": 28.6,
+                "explanation": "",
+            },
+        ]
+        result = build_quality_diagnostics(components, STAKEHOLDER_WEIGHTS)
+        findings = {item["key"]: item for item in result["findings"]}
+        self.assertAlmostEqual(
+            findings["student_daily_workload_balance"]["potential_overall_points"],
+            2.3,
+            places=1,
+        )
+        self.assertAlmostEqual(
+            findings["student_attendance_days"]["potential_overall_points"],
+            3.4,
+            places=1,
+        )
+        self.assertIn(
+            "28.6% share of the area",
+            findings["student_attendance_days"]["expected_benefit"],
+        )
+
+    def test_total_expected_points_match_max_gain_with_not_applicable_measure(self):
+        components = [
+            {
+                "key": "student_daily_workload_balance",
+                "category": "students",
+                "label": "Student Daily Class Balance",
+                "score": 80.0,
+                "status": "complete",
+                "weight": 30,
+                "effective_weight": 60.0,
+                "explanation": "",
+            },
+            {
+                "key": "student_attendance_days",
+                "category": "students",
+                "label": "Days on Campus",
+                "score": 70.0,
+                "status": "complete",
+                "weight": 20,
+                "effective_weight": 40.0,
+                "explanation": "",
+            },
+            {
+                "key": "room_type_suitability",
+                "category": "university",
+                "label": "Suitable Room Type",
+                "score": 90.0,
+                "status": "complete",
+                "weight": 100,
+                "effective_weight": 100.0,
+                "explanation": "",
+            },
+        ]
+        result = build_quality_diagnostics(components, STAKEHOLDER_WEIGHTS)
+        total = sum(
+            item["potential_overall_points"]
+            for item in result["findings"]
+            if item["potential_overall_points"] is not None
+        )
+        # Students: 0.35 x (0.6 x 20 + 0.4 x 30) = 8.4; room: 0.35 x 10 = 3.5
+        self.assertAlmostEqual(total, 11.9, places=1)
+
+
 class BottleneckAnalysisTests(unittest.TestCase):
     def _connection(self):
         connection = QualityAssessmentConnection()
@@ -853,6 +1029,159 @@ class BottleneckAnalysisTests(unittest.TestCase):
         self.assertIn("flexibility", result)
         self.assertEqual(result["flexibility"]["total_sessions"], 3)
         self.assertIn("limitations", result)
+        # Positive instructor effect, neutral student effect.
+        self.assertEqual(move["idle_minutes_reduced"], 60)
+        self.assertAlmostEqual(move["overall_score_change"], 7.5, places=1)
+        self.assertAlmostEqual(move["student_experience_change"], 0.0, places=1)
+        self.assertAlmostEqual(move["instructor_experience_change"], 25.0, places=1)
+        before = move["quality_before"]
+        after = move["quality_after"]
+        self.assertAlmostEqual(before["overall_score"], 92.5, places=1)
+        self.assertAlmostEqual(after["overall_score"], 100.0, places=1)
+        self.assertEqual(before["student_experience"], 100.0)
+        self.assertEqual(after["student_experience"], 100.0)
+        self.assertAlmostEqual(before["instructor_experience"], 75.0, places=1)
+        self.assertAlmostEqual(after["instructor_experience"], 100.0, places=1)
+        self.assertIsNone(before["metrics"]["student_daily_workload_balance"])
+        self.assertIsNone(before["metrics"]["course_distribution"])
+        self.assertEqual(before["metrics"]["student_daily_workload_intensity"], 100.0)
+        self.assertEqual(before["metrics"]["student_attendance_days"], 100.0)
+        self.assertEqual(before["metrics"]["instructor_daily_workload_balance"], 75.0)
+        self.assertAlmostEqual(
+            before["metrics"]["instructor_schedule_compactness"], 66.7, places=1
+        )
+        self.assertEqual(before["metrics"]["instructor_teaching_day_distribution"], 90.0)
+        self.assertIsNone(after["metrics"]["instructor_daily_workload_balance"])
+        self.assertEqual(after["metrics"]["instructor_schedule_compactness"], 100.0)
+        self.assertEqual(after["metrics"]["instructor_teaching_day_distribution"], 100.0)
+        self.assertAlmostEqual(
+            move["quality_changes"]["instructor_schedule_compactness"], 33.3, places=1
+        )
+        self.assertEqual(move["quality_changes"]["student_attendance_days"], 0.0)
+        self.assertIsNone(move["quality_changes"]["instructor_daily_workload_balance"])
+        self.assertEqual(result["gap_move_screening"]["rejected_moves"], 0)
+
+    def test_rejects_gap_move_that_hurts_student_experience(self):
+        connection = QualityAssessmentConnection()
+        connection.rows = [
+            make_row(
+                1,
+                slot_id=1,
+                day=1,
+                start=time(9),
+                end=time(10),
+                room_id=1,
+                room_name="Hall",
+                room_capacity=60,
+                instructor_id=1,
+                instructor_name="Instructor A",
+                group_id=11,
+                group_number=4,
+                course_id=101,
+                course_code="CS101",
+                group_course_id=101,
+            ),
+            make_row(
+                2,
+                slot_id=3,
+                day=1,
+                start=time(11),
+                end=time(12),
+                room_id=1,
+                room_name="Hall",
+                room_capacity=60,
+                instructor_id=1,
+                instructor_name="Instructor A",
+                group_id=12,
+                group_number=5,
+                course_id=102,
+                course_code="CS102",
+                group_course_id=102,
+            ),
+            make_row(
+                3,
+                slot_id=4,
+                day=2,
+                start=time(10),
+                end=time(11),
+                room_id=1,
+                room_name="Hall",
+                room_capacity=60,
+                instructor_id=1,
+                instructor_name="Instructor A",
+                group_id=13,
+                group_number=6,
+                course_id=103,
+                course_code="CS103",
+                group_course_id=103,
+            ),
+            make_row(
+                4,
+                slot_id=5,
+                day=2,
+                start=time(11),
+                end=time(12),
+                room_id=1,
+                room_name="Hall",
+                room_capacity=60,
+                instructor_id=1,
+                instructor_name="Instructor A",
+                group_id=13,
+                group_number=6,
+                course_id=104,
+                course_code="CS104",
+                group_course_id=104,
+                session_number=1,
+            ),
+        ]
+        connection.slots = [
+            (1, 1, time(9), time(10)),
+            (2, 1, time(10), time(11)),
+            (3, 1, time(11), time(12)),
+            (4, 2, time(10), time(11)),
+            (5, 2, time(11), time(12)),
+        ]
+        connection.rooms = [(1, "Hall", 60, "LECTURE")]
+        result = analyze_timetable_bottlenecks(connection)
+        keys = {item["key"] for item in result["findings"]}
+        # Both gap-filling options reduce the instructor's Monday gap, but they
+        # add a campus day for Group 6 and lower the overall score.
+        self.assertNotIn("instructor_gap_opportunity", keys)
+        self.assertEqual(result["gap_move_screening"]["rejected_moves"], 2)
+        self.assertEqual(
+            result["gap_move_screening"]["rejection_reasons"],
+            {
+                "lowers_overall_quality": 2,
+                "harms_student_experience": 2,
+                "worsens_instructor_experience": 2,
+            },
+        )
+        # Confirm the rejected move really hurts the student measure.
+        snapshot = load_timetable_snapshot(connection, None)
+        before_report = calculate_quality_from_snapshot(snapshot)
+        before_components = {item["key"]: item for item in before_report["components"]}
+        self.assertEqual(before_components["student_attendance_days"]["score"], 100.0)
+        moved_session = next(
+            item for item in snapshot["sessions"] if item["session_id"] == 3
+        )
+        moved = _moved_snapshot(snapshot, 3, 2, 1, 600, 660, 60, 1)
+        self.assertEqual(moved_session["day"], 2)
+        after_report = calculate_quality_from_snapshot(moved)
+        after_components = {item["key"]: item for item in after_report["components"]}
+        # Group 6 drops from 1 campus day to 2 (85), so the weighted average
+        # of the three equal-size groups is (85 + 100 + 100) / 3 = 95.
+        self.assertEqual(after_components["student_attendance_days"]["score"], 95.0)
+        self.assertGreater(
+            after_components["instructor_schedule_compactness"]["score"],
+            before_components["instructor_schedule_compactness"]["score"],
+        )
+        self.assertLess(
+            after_report["score_percent"], before_report["score_percent"]
+        )
+        self.assertLess(
+            after_report["stakeholder_categories"]["students"]["score"],
+            before_report["stakeholder_categories"]["students"]["score"],
+        )
 
     def test_room_capacity_is_not_reported_as_quality_opportunity(self):
         result = analyze_timetable_bottlenecks(self._connection())
@@ -866,12 +1195,12 @@ class BottleneckAnalysisTests(unittest.TestCase):
             result["resource_indicators"]["room_coverage"]["rooms_used"], 1
         )
 
-    def _fragmentation_connection(
+    def _room_move_connection(
         self,
         *,
         source_room_type="LECTURE",
-        session_activity="lecture",
-        target_room_type="LECTURE",
+        session_activity="section",
+        target_room_type="SECTION",
         target_capacity=30,
     ):
         connection = QualityAssessmentConnection()
@@ -905,7 +1234,7 @@ class BottleneckAnalysisTests(unittest.TestCase):
                 room_name="Shared",
                 room_capacity=target_capacity,
                 room_type=target_room_type,
-                activity_type="lecture",
+                activity_type=session_activity,
                 instructor_id=2,
                 instructor_name="Instructor B",
                 group_id=12,
@@ -925,7 +1254,7 @@ class BottleneckAnalysisTests(unittest.TestCase):
                 room_name="Shared",
                 room_capacity=target_capacity,
                 room_type=target_room_type,
-                activity_type="lecture",
+                activity_type=session_activity,
                 instructor_id=3,
                 instructor_name="Instructor C",
                 group_id=13,
@@ -947,35 +1276,87 @@ class BottleneckAnalysisTests(unittest.TestCase):
         ]
         return connection
 
-    def test_reports_avoidable_fragmentation_only_with_overall_safe_evidence(self):
-        result = analyze_timetable_bottlenecks(self._fragmentation_connection())
+    def test_reports_room_type_move_only_with_safe_evidence(self):
+        result = analyze_timetable_bottlenecks(self._room_move_connection())
         finding = next(
             item
             for item in result["findings"]
             if item["key"] == "avoidable_resource_fragmentation"
         )
         self.assertEqual(finding["type"], "opportunity")
-        self.assertIsNone(finding["related_metric"])
+        self.assertEqual(finding["related_metric"], "room_type_suitability")
+        self.assertEqual(finding["category"], "university")
         self.assertEqual(finding["affected_count"], 1)
         item = finding["affected"][0]
         self.assertEqual(item["from_room"], "Solo")
         self.assertEqual(item["to_room"], "Shared")
+        self.assertEqual(item["from_room_type"], "LECTURE")
+        self.assertEqual(item["to_room_type"], "SECTION")
         self.assertEqual(item["day"], "Monday")
         self.assertEqual(item["period"], "09:00-10:00")
         self.assertTrue(item["students_unchanged"])
         self.assertTrue(item["instructors_unchanged"])
-        self.assertEqual(item["room_type_suitability_effect"], "unchanged")
-        self.assertEqual(item["rooms_used_before"], 2)
-        self.assertEqual(item["rooms_used_after"], 1)
-        self.assertEqual(item["utilization_before_percent"], 50.0)
-        self.assertEqual(item["utilization_after_percent"], 100.0)
-        self.assertIn("does not change the quality score", finding["expected_benefit"])
+        self.assertEqual(item["room_type_suitability_effect"], "improved")
+        self.assertNotIn("utilization_before_percent", item)
+        self.assertNotIn("rooms_used_after", item)
         self.assertIn("hard_constraints_screened", item)
+        self.assertIn(
+            "Room Suitability can rise by up to 33.3 points",
+            finding["expected_benefit"],
+        )
+        self.assertIn("from 66.7% to 100.0%", finding["expected_benefit"])
+        self.assertIn("Room usage is not scored", finding["expected_benefit"])
+        self.assertIn("not a separate weakness", finding["what_is_wrong"])
 
-    def test_fragmentation_does_not_recommend_cyclic_swaps(self):
-        connection = self._fragmentation_connection()
-        connection.rows = connection.rows[:2]
-        connection.slots = connection.slots[:2]
+    def test_room_move_sequence_does_not_double_book_a_room(self):
+        connection = QualityAssessmentConnection()
+        connection.slots = [(1, 1, time(9), time(10))]
+        connection.rooms = [
+            (1, "Solo A", 30, "LECTURE"),
+            (2, "Solo B", 30, "LECTURE"),
+            (3, "Flat", 30, "SECTION"),
+        ]
+        connection.rows = [
+            make_row(
+                1,
+                slot_id=1,
+                day=1,
+                start=time(9),
+                end=time(10),
+                room_id=1,
+                room_name="Solo A",
+                room_capacity=30,
+                room_type="LECTURE",
+                activity_type="section",
+                instructor_id=1,
+                instructor_name="Instructor A",
+                group_id=11,
+                group_number=4,
+                course_id=101,
+                course_code="CS101",
+                group_course_id=101,
+            ),
+            make_row(
+                2,
+                slot_id=1,
+                day=1,
+                start=time(9),
+                end=time(10),
+                room_id=2,
+                room_name="Solo B",
+                room_capacity=30,
+                room_type="LECTURE",
+                activity_type="section",
+                instructor_id=2,
+                instructor_name="Instructor B",
+                group_id=12,
+                group_number=5,
+                course_id=102,
+                course_code="CS102",
+                group_course_id=102,
+                session_number=1,
+            ),
+        ]
         result = analyze_timetable_bottlenecks(connection)
         finding = next(
             item
@@ -983,12 +1364,12 @@ class BottleneckAnalysisTests(unittest.TestCase):
             if item["key"] == "avoidable_resource_fragmentation"
         )
         self.assertEqual(finding["affected_count"], 1)
-        self.assertIn("from 50.0% to about 100.0%", finding["expected_benefit"])
+        self.assertEqual(finding["affected"][0]["to_room"], "Flat")
 
-    def test_fragmentation_move_is_skipped_when_room_type_quality_would_drop(self):
+    def test_room_move_is_skipped_when_no_preferred_room_exists(self):
         result = analyze_timetable_bottlenecks(
-            self._fragmentation_connection(
-                source_room_type="SECTION",
+            self._room_move_connection(
+                source_room_type="LECTURE",
                 session_activity="section",
                 target_room_type="LECTURE",
             )
@@ -997,9 +1378,9 @@ class BottleneckAnalysisTests(unittest.TestCase):
         self.assertNotIn("avoidable_resource_fragmentation", keys)
         self.assertFalse(result["resource_indicators"]["scored"])
 
-    def test_fragmentation_move_is_skipped_when_target_capacity_is_insufficient(self):
+    def test_room_move_is_skipped_when_target_capacity_is_insufficient(self):
         result = analyze_timetable_bottlenecks(
-            self._fragmentation_connection(target_capacity=10)
+            self._room_move_connection(target_capacity=10)
         )
         keys = {item["key"] for item in result["findings"]}
         self.assertNotIn("avoidable_resource_fragmentation", keys)
@@ -1016,6 +1397,69 @@ class BottleneckAnalysisTests(unittest.TestCase):
                 finding["type"],
                 {"opportunity", "suspected_constraint", "measured_weakness"},
             )
+
+
+class GapMoveQualityDecisionTests(unittest.TestCase):
+    def _summary(self, score=90.0):
+        return {
+            "overall_score": score,
+            "status": "complete",
+            "hard_rules_valid": True,
+            "student_experience": score,
+            "instructor_experience": score,
+            "room_suitability": score,
+            "metrics": {key: score for key in GAP_MOVE_METRIC_KEYS},
+        }
+
+    def test_neutral_effect_is_accepted_with_zero_changes(self):
+        accepted, reasons, changes = _gap_move_quality_decision(
+            self._summary(90.0), self._summary(90.0)
+        )
+        self.assertTrue(accepted)
+        self.assertEqual(reasons, [])
+        for key in GAP_MOVE_METRIC_KEYS:
+            self.assertEqual(changes[key], 0.0, key)
+
+    def test_rejects_move_that_lowers_overall_quality(self):
+        before = self._summary(90.0)
+        after = self._summary(89.0)
+        accepted, reasons, _ = _gap_move_quality_decision(before, after)
+        self.assertFalse(accepted)
+        self.assertIn("lowers_overall_quality", reasons)
+
+    def test_rejects_move_that_harms_student_experience(self):
+        before = self._summary(90.0)
+        after = self._summary(90.0)
+        after["metrics"]["student_attendance_days"] = 80.0
+        accepted, reasons, changes = _gap_move_quality_decision(before, after)
+        self.assertFalse(accepted)
+        self.assertIn("harms_student_experience", reasons)
+        self.assertEqual(changes["student_attendance_days"], -10.0)
+
+    def test_rejects_move_that_improves_instructor_at_student_cost(self):
+        before = self._summary(90.0)
+        after = self._summary(90.5)
+        after["student_experience"] = 88.0
+        after["metrics"]["instructor_schedule_compactness"] = 95.0
+        accepted, reasons, _ = _gap_move_quality_decision(before, after)
+        self.assertFalse(accepted)
+        self.assertIn("harms_student_experience", reasons)
+
+    def test_rejects_move_that_worsens_instructor_experience(self):
+        before = self._summary(90.0)
+        after = self._summary(90.0)
+        after["instructor_experience"] = 85.0
+        accepted, reasons, _ = _gap_move_quality_decision(before, after)
+        self.assertFalse(accepted)
+        self.assertIn("worsens_instructor_experience", reasons)
+
+    def test_rejects_move_that_fails_a_hard_rule(self):
+        before = self._summary(90.0)
+        after = self._summary(95.0)
+        after["hard_rules_valid"] = False
+        accepted, reasons, _ = _gap_move_quality_decision(before, after)
+        self.assertFalse(accepted)
+        self.assertEqual(reasons, ["hard_rule_violation"])
 
 
 class OptimizerAlignmentTests(unittest.TestCase):

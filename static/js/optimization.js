@@ -132,7 +132,7 @@ function buildDifferenceCard() {
       h("p", { class: "muted", text: "Every strategy uses the same required scheduling rules. The strategy only changes the quality goals the builder balances." }),
       h("p", null,
         h("strong", { text: "Balanced Strategy: " }),
-        h("span", { text: "Balances student needs, instructor needs, and university room use together." })
+        h("span", { text: "Balances student needs, instructor needs, and room suitability together." })
       ),
       h("p", null,
         h("strong", { text: "Instructor-Focused Strategy: " }),
